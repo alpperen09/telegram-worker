@@ -1,0 +1,125 @@
+# telegram-worker
+
+Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** doğrudan kendi Telegram kanalınıza kopyalayan, Linux sunucular için **Docker Compose** tabanlı 7/24 çalışan terminal aracı.
+
+> **Paylaşım, iletme ve indirmenin yasak olduğu (içerik korumalı / `noforwards`) kanallarda da sorunsuz çalışır.**  
+> Korumalı kanallardaki videoları bilgisayarınıza veya sunucu diskine indirmeden, yalnızca RAM üzerinden **512 KiB**’lık parçalar halinde doğrudan hedef kanalınıza aktarır. Korumasız kanallarda ise sıfır trafikle anında sunucu-içi kopyalama yapar.
+
+---
+
+## Öne Çıkan Özellikler
+
+- **Paylaşım ve indirme yasaklı kanallarda tam destek**: İçerik koruması (`noforwards`) açık olan kanallardaki videoları orijinal çözünürlüğü, süresi, kapak görüntüsü (thumbnail) ve açıklamasıyla (caption) birlikte hedef kanalınıza kopyalar.
+- **Sıfır-disk aktarım mimarisi**: Korumalı kanallarda dahi diske geçici video dosyası yazmaz; 2 GB / 4 GB büyüklüğündeki videolarda bile yalnızca birkaç MB sabit RAM kullanarak sunucu diskini ve belleğini yormaz.
+- **7/24 arka planda çalışma (Docker Compose)**: Terminal uygulamasından **Güvenli çıkış** yaptığınızda veya SSH bağlantınız koptuğunda tüm aktif workerlar arka planda çalışmaya devam eder.
+- **Çoklu worker yönetimi**:
+  - **Yeni worker ekle**: Bağlı Telegram hesabındaki tüm kanalları/grupları listeler (arama destekli); önce kaynak kanalı, sonra yazma yetkinizin olduğu hedef kanalı seçmenizi ister.
+  - **Workerları görüntüle & yönet**: Anlık durum, aktarılan/hata sayıları, canlı yüzde ilerlemesi, duraklat/devam ettir ve worker bazlı loglar.
+  - **Worker sil**: Seçilen worker’ı anında durdurur ve kaldırır.
+- **Esnek kopyalama modları**:
+  - **Geçmiş + Yeni videolar**: Kanaldaki eski videoları baştan sona sırayla aktarır, ardından yeni gelen videoları canlı takip eder.
+  - **Sadece yeni gelen videolar**: Kanalı canlı izler, yeni video paylaşıldıkça anında kopyalar.
+  - **Sadece geçmiş videolar**: Tek seferlik arşiv aktarımı yapar.
+- **Kaldığı yerden devam ve mükerrer koruma**: Sunucu veya konteyner yeniden başlasa bile kopyalanan video ID’leri SQLite veritabanında tutulduğu için aynı video tekrar gönderilmez.
+- **Güzel ve sade terminal arayüzü**: `startcli.sh` üzerinden renkli, tablolu ve Türkçe etkileşimli yönetim ekranı.
+
+---
+
+## Gereksinimler
+
+- **Linux sunucu** (Ubuntu / Debian / CentOS vb. — 1 GB RAM’li sunucularda bile rahatça çalışır)
+- **Docker** ve **Docker Compose** (`docker compose version` çalışır durumda olmalı)
+- Kendi Telegram hesabınız için **API ID** ve **API Hash** (ücretsiz, 1 dakikada alınır):
+  1. [https://my.telegram.org](https://my.telegram.org) adresine gidin ve telefon numaranızla giriş yapın.
+  2. **API development tools** menüsüne girip yeni bir uygulama oluşturun.
+  3. Ekranda verilen `App api_id` ve `App api_hash` değerlerini not alın.
+
+---
+
+## Kurulum
+
+### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
+
+```bash
+curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.0/telegram-worker-v0.0.zip
+unzip telegram-worker-v0.0.zip
+cd telegram-worker
+chmod +x startcli.sh
+./startcli.sh
+```
+
+### Yöntem 2: Git ile Kurulum
+
+```bash
+git clone https://github.com/alpperen09/telegram-worker.git
+cd telegram-worker
+chmod +x startcli.sh
+./startcli.sh
+```
+
+> `./startcli.sh` ilk çalıştırmada Docker imajını otomatik derler, `tgworker` arka plan servisini başlatır ve yönetim ekranını açar.
+
+---
+
+## Kullanım
+
+### 1. İlk Kurulum (Yalnızca İlk Seferde)
+`./startcli.sh` çalıştırıldığında Telegram oturumu henüz açılmamışsa kurulum sihirbazı otomatik başlar:
+1. `Telegram API ID` ve `Telegram API Hash` bilgilerinizi girin.
+2. Uluslararası formatta telefon numaranızı girin (örn. `+905551112233`).
+3. Telegram uygulamanıza gelen doğrulama kodunu girin (hesabınızda İki Adımlı Doğrulama / 2FA açıksa şifrenizi de soracaktır).
+4. Giriş tamamlandığında oturum sunucudaki `./data/` klasörüne kaydedilir; sonraki açılışlarda tekrar sorulmaz.
+
+### 2. Yeni Worker Ekleme
+Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
+1. **Kaynak kanal seçimi**: Hesabınızdaki kanallar ve gruplar listelenir (`🔒 Korumalı` / `Açık` etiketiyle). Numara yazarak seçebilir veya metin yazarak hızlıca filtreleyebilirsiniz.
+2. **Hedef kanal seçimi**: Videoların kopyalanacağı, gönderim yetkinizin bulunduğu kanallar veya **Kayıtlı Mesajlar** listelenir.
+3. **Kopyalama modu ve açıklama (caption)**:
+   - `Geçmiş + Yeni`, `Sadece Yeni` veya `Sadece Geçmiş` modunu seçin.
+   - Orijinal video açıklamasının (caption) korunup korunmayacağını belirleyin.
+4. Onayladığınız anda worker arka planda çalışmaya başlar.
+
+### 3. Workerları Görüntüleme, Duraklatma ve Silme
+- **`[2] Workerları görüntüle & yönet`**: Tüm workerların durumunu, aktarılan/hatalı video sayısını ve anlık yüzde ilerlemesini gösterir. Aynı ekrandan `r` ile yenileyebilir, `p` ile worker duraklatıp devam ettirebilir, `l` ile worker loglarını inceleyebilirsiniz.
+- **`[3] Worker sil`**: İstediğiniz worker’ı ID’sini girerek anında durdurup silebilirsiniz.
+- **`[4] Logları görüntüle`**: Sistem ve aktarım loglarını renkli tablo olarak izlersiniz.
+
+### 4. Güvenli Çıkış (Arka Planda Çalışmaya Devam Et)
+İşiniz bittiğinde ana menüden **`[0] Güvenli çıkış`** seçeneğini seçin (veya `Ctrl+C` yapın):
+- Yalnızca terminal yönetim ekranı kapanır.
+- Docker Compose içindeki **`tgworker`** servisi ve tüm aktif workerlar **arka planda kesintisiz çalışmaya devam eder**.
+- SSH bağlantınızı güvenle kapatabilirsiniz. Yönetim ekranına tekrar girmek istediğinizde `./startcli.sh` çalıştırmanız yeterlidir.
+
+---
+
+## Yararlı Komutlar
+
+```bash
+# Terminal yönetim ekranını aç
+./startcli.sh
+
+# Arka plan servisinin durumunu gör
+docker compose ps
+
+# Arka plan canlı loglarını takip et
+docker compose logs -f
+
+# Servisi yeniden başlat
+docker compose restart
+
+# Servisi tamamen durdur
+docker compose down
+```
+
+---
+
+## Gizlilik ve Güvenlik
+
+- Tüm oturum dosyaları (`session.session`), API bilgileri ve worker veritabanı (`state.db`) **yalnızca kendi sunucunuzdaki `./data/` klasöründe** (`chmod 700`) saklanır.
+- CLI ile arka plan servisi yalnızca yerel Unix soketi (`/app/data/control.sock`) üzerinden haberleşir; dışarıya hiçbir ağ portu açılmaz.
+- Üçüncü parti hiçbir sunucu, analitik veya dış servis kullanılmaz.
+- Yalnızca erişim ve paylaşım hakkına sahip olduğunuz içerikler için kullanın.
+
+## Lisans
+
+[GNU General Public License v3.0](./LICENSE)

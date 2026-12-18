@@ -1,0 +1,607 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import signal
+from dataclasses import dataclass, field
+from typing import Any
+
+from aiohttp import web
+from telethon import TelegramClient, events
+from telethon.errors import (
+    PasswordHashInvalidError,
+    PhoneCodeExpiredError,
+    PhoneCodeInvalidError,
+    PhoneNumberInvalidError,
+    SessionPasswordNeededError,
+)
+from telethon.tl.types import Channel, Chat, InputMessagesFilterVideo, User
+
+from .config import DATA_DIR, SESSION_PATH, SOCK_PATH, StateStore
+from .relay import is_video_message, relay_video_zero_disk, video_filename
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("tgworker.daemon")
+
+
+@dataclass
+class WorkerRuntime:
+    worker_id: int
+    source_id: int
+    phase: str = "starting"
+    current_file: str = ""
+    done_bytes: int = 0
+    total_bytes: int = 0
+    live_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
+    task: asyncio.Task | None = None
+
+    def to_status(self) -> dict[str, Any]:
+        pct = int(self.done_bytes * 100 / self.total_bytes) if self.total_bytes > 0 else 0
+        return {
+            "running": self.task is not None and not self.task.done(),
+            "phase": self.phase,
+            "current_file": self.current_file,
+            "done_bytes": self.done_bytes,
+            "total_bytes": self.total_bytes,
+            "progress_pct": min(100, pct),
+        }
+
+
+class WorkerDaemon:
+    """Single-owner Telethon daemon that runs 24/7 in Docker Compose and serves CLI requests over Unix socket."""
+
+    def __init__(self) -> None:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.store = StateStore()
+        self.client: TelegramClient | None = None
+        self.authorized: bool = False
+        self.me: User | None = None
+        self._pending_phone: str = ""
+        self._pending_hash: str = ""
+        self._handler_attached: bool = False
+        self._runtimes: dict[int, WorkerRuntime] = {}
+        self._relay_sem = asyncio.Semaphore(2)
+        self._setup_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+
+    def _log(self, level: str, message: str, worker_id: int | None = None) -> None:
+        self.store.add_log(level, message, worker_id)
+        prefix = f"[W#{worker_id}] " if worker_id is not None else ""
+        getattr(log, level.lower(), log.info)(f"{prefix}{message}")
+
+    def _account_info(self) -> dict[str, Any] | None:
+        if not self.me:
+            return None
+        name = " ".join(p for p in [self.me.first_name, self.me.last_name] if p).strip()
+        return {
+            "id": int(self.me.id),
+            "name": name or str(self.me.id),
+            "username": self.me.username or "",
+            "phone": self.me.phone or self.store.get_setting("phone", ""),
+        }
+
+    async def startup(self) -> None:
+        creds = self.store.get_credentials()
+        if not creds:
+            self._log("INFO", "Daemon hazır. İlk kurulum için CLI bağlantısı bekleniyor.")
+            return
+        try:
+            await self._connect_client(creds["api_id"], creds["api_hash"])
+            if self.client and await self.client.is_user_authorized():
+                await self._on_authorized()
+            else:
+                self._log("WARN", "Telegram oturumu henüz doğrulanmamış. CLI üzerinden giriş yapın.")
+        except Exception as exc:
+            self._log("ERROR", f"Başlangıç bağlantı hatası: {exc}")
+
+    async def _connect_client(self, api_id: int, api_hash: str) -> None:
+        if self.client:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+            self._handler_attached = False
+        self.client = TelegramClient(
+            str(SESSION_PATH),
+            int(api_id),
+            api_hash,
+            connection_retries=None,
+            retry_delay=3,
+            auto_reconnect=True,
+        )
+        await self.client.connect()
+
+    async def _on_authorized(self) -> None:
+        assert self.client is not None
+        self.authorized = True
+        self.me = await self.client.get_me()
+        # Warm dialog cache so private channel input entities resolve immediately.
+        try:
+            await self.client.get_dialogs(limit=200)
+        except Exception:
+            pass
+        if not self._handler_attached:
+            self.client.add_event_handler(self._on_new_message, events.NewMessage())
+            self._handler_attached = True
+        acc = self._account_info() or {}
+        self._log("INFO", f"Telegram oturumu açıldı: {acc.get('name', '')} (@{acc.get('username', '-')})")
+        await self._sync_workers()
+
+    async def _on_new_message(self, event: events.NewMessage.Event) -> None:
+        msg = event.message
+        if not is_video_message(msg):
+            return
+        chat_id = event.chat_id
+        if chat_id is None:
+            return
+        for worker_id, rt in list(self._runtimes.items()):
+            if rt.source_id == chat_id and rt.task and not rt.task.done():
+                worker = self.store.get_worker(worker_id)
+                if worker and worker["enabled"] and worker["mode"] in ("live", "both"):
+                    await rt.live_queue.put(msg)
+
+    async def _sync_workers(self) -> None:
+        if not self.authorized or not self.client:
+            return
+        workers = self.store.list_workers()
+        active_ids = {w["id"] for w in workers if w["enabled"]}
+        for wid in list(self._runtimes.keys()):
+            if wid not in active_ids:
+                await self._stop_worker(wid)
+        for w in workers:
+            if w["enabled"] and w["id"] not in self._runtimes:
+                self._start_worker(w)
+
+    def _start_worker(self, worker: dict[str, Any]) -> None:
+        wid = int(worker["id"])
+        rt = WorkerRuntime(worker_id=wid, source_id=int(worker["source_id"]), phase="starting")
+        self._runtimes[wid] = rt
+        rt.task = asyncio.create_task(self._run_worker(wid, rt), name=f"worker-{wid}")
+
+    async def _stop_worker(self, worker_id: int) -> None:
+        rt = self._runtimes.pop(worker_id, None)
+        if not rt:
+            return
+        rt.phase = "paused"
+        if rt.task and not rt.task.done():
+            rt.task.cancel()
+            try:
+                await rt.task
+            except asyncio.CancelledError:
+                pass
+
+    async def _stop_all_workers(self) -> None:
+        for wid in list(self._runtimes.keys()):
+            await self._stop_worker(wid)
+
+    async def _run_worker(self, worker_id: int, rt: WorkerRuntime) -> None:
+        assert self.client is not None
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            return
+        self._log("INFO", f"Worker başlatıldı: {worker['source_title']} → {worker['target_title']} ({worker['mode']})", worker_id)
+
+        try:
+            src_entity = await self.client.get_input_entity(int(worker["source_id"]))
+            dst_entity = await self.client.get_input_entity(int(worker["target_id"]))
+        except Exception:
+            # Refresh dialogs once in case entity was not yet cached.
+            try:
+                await self.client.get_dialogs(limit=300)
+                src_entity = await self.client.get_input_entity(int(worker["source_id"]))
+                dst_entity = await self.client.get_input_entity(int(worker["target_id"]))
+            except Exception as exc:
+                rt.phase = "error"
+                self.store.record_failure(worker_id, f"Kanal çözümlenemedi: {exc}")
+                self._log("ERROR", f"Kanal çözümlenemedi: {exc}", worker_id)
+                return
+
+        async def process_video(msg: Any, *, is_history: bool) -> None:
+            current = self.store.get_worker(worker_id)
+            if not current or not current["enabled"]:
+                return
+            if self.store.is_copied(worker_id, int(msg.id)):
+                if is_history:
+                    self.store.update_checkpoint(worker_id, int(msg.id))
+                return
+
+            fname = video_filename(msg)
+            total = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
+
+            async with self._relay_sem:
+                rt.phase = "copying"
+                rt.current_file = fname
+                rt.done_bytes = 0
+                rt.total_bytes = total
+
+                def on_progress(done: int, size: int) -> None:
+                    rt.done_bytes = done
+                    rt.total_bytes = size
+
+                def on_log(text: str) -> None:
+                    self._log("WARN", text, worker_id)
+
+                try:
+                    method = await relay_video_zero_disk(
+                        self.client,
+                        msg,
+                        src_entity,
+                        dst_entity,
+                        source_protected=bool(current["source_protected"]),
+                        keep_caption=bool(current["keep_caption"]),
+                        progress_cb=on_progress,
+                        log_cb=on_log,
+                    )
+                    self.store.mark_copied(worker_id, int(msg.id), update_checkpoint=is_history)
+                    tag = "anında iletildi" if method == "forwarded" else "sıfır-disk akışla gönderildi"
+                    self._log("INFO", f"#{msg.id} ({fname}) {tag}.", worker_id)
+                    # Polite spacing between videos to keep Telegram account healthy.
+                    await asyncio.sleep(1.5)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.store.record_failure(worker_id, str(exc))
+                    self._log("ERROR", f"#{msg.id} ({fname}) aktarılamadı: {exc}", worker_id)
+                    await asyncio.sleep(3.0)
+                finally:
+                    rt.current_file = ""
+                    rt.done_bytes = 0
+                    rt.total_bytes = 0
+
+        try:
+            # Phase 1: Historical video backfill (if mode is 'history' or 'both').
+            worker = self.store.get_worker(worker_id)
+            if worker and worker["mode"] in ("history", "both") and not worker["history_done"]:
+                rt.phase = "history"
+                min_id = int(worker["last_msg_id"])
+                self._log("INFO", f"Geçmiş videolar taranıyor (min_id={min_id})...", worker_id)
+                async for msg in self.client.iter_messages(
+                    src_entity,
+                    filter=InputMessagesFilterVideo,
+                    reverse=True,
+                    min_id=min_id,
+                ):
+                    if not is_video_message(msg):
+                        continue
+                    await process_video(msg, is_history=True)
+                    rt.phase = "history"
+                self.store.mark_history_done(worker_id)
+                self._log("INFO", "Geçmiş video taraması tamamlandı.", worker_id)
+
+            # Phase 2: Live monitoring (if mode is 'live' or 'both').
+            worker = self.store.get_worker(worker_id)
+            if not worker or worker["mode"] == "history":
+                rt.phase = "completed"
+                return
+
+            rt.phase = "live"
+            self._log("INFO", "Canlı dinleme aktif — yeni videolar bekleniyor.", worker_id)
+            while True:
+                msg = await rt.live_queue.get()
+                try:
+                    await process_video(msg, is_history=False)
+                finally:
+                    rt.live_queue.task_done()
+                    rt.phase = "live"
+        except asyncio.CancelledError:
+            rt.phase = "paused"
+            self._log("INFO", "Worker durduruldu.", worker_id)
+            raise
+        except Exception as exc:
+            rt.phase = "error"
+            self.store.record_failure(worker_id, str(exc))
+            self._log("ERROR", f"Worker beklenmeyen hata: {exc}", worker_id)
+
+    # --- HTTP over Unix Socket Control API ---
+    async def handle_status(self, _request: web.Request) -> web.Response:
+        creds = self.store.get_credentials()
+        workers = self.store.list_workers()
+        active_transfers = [
+            {"worker_id": wid, **rt.to_status()}
+            for wid, rt in self._runtimes.items()
+            if rt.phase == "copying"
+        ]
+        return web.json_response(
+            {
+                "configured": creds is not None,
+                "authorized": self.authorized,
+                "api_id": creds["api_id"] if creds else None,
+                "phone": creds["phone"] if creds else "",
+                "account": self._account_info(),
+                "worker_count": len(workers),
+                "enabled_count": sum(1 for w in workers if w["enabled"]),
+                "active_transfers": active_transfers,
+            }
+        )
+
+    async def handle_setup_start(self, request: web.Request) -> web.Response:
+        async with self._setup_lock:
+            body = await request.json()
+            try:
+                api_id = int(str(body.get("api_id", "")).strip())
+                api_hash = str(body.get("api_hash", "")).strip()
+                phone = str(body.get("phone", "")).strip()
+                if api_id <= 0 or len(api_hash) < 16 or not phone:
+                    return web.json_response({"ok": False, "error": "Geçersiz API ID, API Hash veya telefon numarası."}, status=400)
+            except ValueError:
+                return web.json_response({"ok": False, "error": "API ID sayısal olmalıdır."}, status=400)
+
+            await self._stop_all_workers()
+            self.authorized = False
+            self.me = None
+            self.store.set_setting("api_id", str(api_id))
+            self.store.set_setting("api_hash", api_hash)
+            self.store.set_setting("phone", phone)
+
+            try:
+                await self._connect_client(api_id, api_hash)
+                assert self.client is not None
+                if await self.client.is_user_authorized():
+                    await self._on_authorized()
+                    return web.json_response({"ok": True, "already_authorized": True, "account": self._account_info()})
+                sent = await self.client.send_code_request(phone)
+                self._pending_phone = phone
+                self._pending_hash = sent.phone_code_hash
+                return web.json_response({"ok": True, "already_authorized": False})
+            except PhoneNumberInvalidError:
+                return web.json_response({"ok": False, "error": "Telefon numarası geçersiz (+90... formatında girin)."}, status=400)
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_setup_verify(self, request: web.Request) -> web.Response:
+        async with self._setup_lock:
+            if not self.client:
+                return web.json_response({"ok": False, "error": "Önce giriş başlatılmalıdır."}, status=400)
+            body = await request.json()
+            code = str(body.get("code", "")).strip()
+            password = str(body.get("password", ""))
+            try:
+                if password:
+                    await self.client.sign_in(password=password)
+                else:
+                    if not code:
+                        return web.json_response({"ok": False, "error": "Doğrulama kodu boş olamaz."}, status=400)
+                    await self.client.sign_in(
+                        phone=self._pending_phone,
+                        code=code,
+                        phone_code_hash=self._pending_hash,
+                    )
+                self._pending_hash = ""
+                await self._on_authorized()
+                return web.json_response({"ok": True, "account": self._account_info()})
+            except SessionPasswordNeededError:
+                return web.json_response({"ok": False, "need_password": True})
+            except PhoneCodeInvalidError:
+                return web.json_response({"ok": False, "error": "Doğrulama kodu hatalı."}, status=400)
+            except PhoneCodeExpiredError:
+                return web.json_response({"ok": False, "error": "Doğrulama kodunun süresi doldu. Yeniden deneyin."}, status=400)
+            except PasswordHashInvalidError:
+                return web.json_response({"ok": False, "error": "2FA şifresi hatalı."}, status=400)
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    async def handle_setup_reset(self, _request: web.Request) -> web.Response:
+        async with self._setup_lock:
+            await self._stop_all_workers()
+            if self.client:
+                try:
+                    await self.client.disconnect()
+                except Exception:
+                    pass
+                self.client = None
+            self.authorized = False
+            self.me = None
+            self._handler_attached = False
+            self.store.clear_settings()
+            for suffix in ("", ".session", ".session-journal", ".session-wal", ".session-shm"):
+                p = DATA_DIR / f"session{suffix}"
+                if p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+            self._log("WARN", "Telegram oturum ve API ayarları sıfırlandı.")
+            return web.json_response({"ok": True})
+
+    async def handle_channels(self, _request: web.Request) -> web.Response:
+        if not self.authorized or not self.client or not self.me:
+            return web.json_response({"ok": False, "error": "Telegram oturumu açık değil."}, status=401)
+        items: list[dict[str, Any]] = [
+            {
+                "id": int(self.me.id),
+                "title": "Kayıtlı Mesajlar (Saved Messages)",
+                "username": self.me.username or "",
+                "kind": "saved",
+                "protected": False,
+                "can_post": True,
+            }
+        ]
+        seen = {int(self.me.id)}
+        async for dialog in self.client.iter_dialogs(limit=300):
+            entity = dialog.entity
+            did = int(dialog.id)
+            if did in seen:
+                continue
+            if isinstance(entity, Channel):
+                seen.add(did)
+                is_broadcast = bool(getattr(entity, "broadcast", False))
+                protected = bool(getattr(entity, "noforwards", False))
+                admin_rights = getattr(entity, "admin_rights", None)
+                banned = getattr(entity, "default_banned_rights", None)
+                if is_broadcast:
+                    can_post = bool(entity.creator or (admin_rights and admin_rights.post_messages))
+                    kind = "channel"
+                else:
+                    can_post = bool(
+                        entity.creator
+                        or admin_rights
+                        or not (banned and (getattr(banned, "send_media", False) or getattr(banned, "send_videos", False)))
+                    )
+                    kind = "supergroup"
+                items.append(
+                    {
+                        "id": did,
+                        "title": dialog.name or getattr(entity, "title", str(did)),
+                        "username": getattr(entity, "username", None) or "",
+                        "kind": kind,
+                        "protected": protected,
+                        "can_post": can_post,
+                    }
+                )
+            elif isinstance(entity, Chat):
+                if getattr(entity, "deactivated", False) or getattr(entity, "left", False):
+                    continue
+                seen.add(did)
+                banned = getattr(entity, "default_banned_rights", None)
+                can_post = not (banned and (getattr(banned, "send_media", False) or getattr(banned, "send_videos", False)))
+                items.append(
+                    {
+                        "id": did,
+                        "title": dialog.name or getattr(entity, "title", str(did)),
+                        "username": "",
+                        "kind": "group",
+                        "protected": bool(getattr(entity, "noforwards", False)),
+                        "can_post": can_post,
+                    }
+                )
+        return web.json_response({"ok": True, "channels": items})
+
+    async def handle_list_workers(self, _request: web.Request) -> web.Response:
+        workers = self.store.list_workers()
+        enriched = []
+        for w in workers:
+            rt = self._runtimes.get(int(w["id"]))
+            status = rt.to_status() if rt else {
+                "running": False,
+                "phase": "paused" if not w["enabled"] else ("completed" if w["mode"] == "history" and w["history_done"] else "idle"),
+                "current_file": "",
+                "done_bytes": 0,
+                "total_bytes": 0,
+                "progress_pct": 0,
+            }
+            enriched.append({**w, "runtime": status})
+        return web.json_response({"ok": True, "workers": enriched})
+
+    async def handle_create_worker(self, request: web.Request) -> web.Response:
+        if not self.authorized or not self.client:
+            return web.json_response({"ok": False, "error": "Telegram oturumu açık değil."}, status=401)
+        body = await request.json()
+        try:
+            source_id = int(body["source_id"])
+            target_id = int(body["target_id"])
+        except (KeyError, ValueError, TypeError):
+            return web.json_response({"ok": False, "error": "Kaynak ve hedef kanal ID gerekli."}, status=400)
+        if source_id == target_id:
+            return web.json_response({"ok": False, "error": "Kaynak ve hedef kanal aynı olamaz."}, status=400)
+
+        worker = self.store.create_worker(
+            name=str(body.get("name", "")),
+            source_id=source_id,
+            source_title=str(body.get("source_title", source_id)),
+            source_username=str(body.get("source_username", "")),
+            source_protected=bool(body.get("source_protected", False)),
+            target_id=target_id,
+            target_title=str(body.get("target_title", target_id)),
+            target_username=str(body.get("target_username", "")),
+            mode=str(body.get("mode", "both")),
+            keep_caption=bool(body.get("keep_caption", True)),
+        )
+        self._start_worker(worker)
+        return web.json_response({"ok": True, "worker": worker})
+
+    async def handle_toggle_worker(self, request: web.Request) -> web.Response:
+        wid = int(request.match_info["id"])
+        worker = self.store.get_worker(wid)
+        if not worker:
+            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+        new_state = not bool(worker["enabled"])
+        updated = self.store.set_worker_enabled(wid, new_state)
+        if new_state and self.authorized:
+            await self._stop_worker(wid)
+            assert updated is not None
+            self._start_worker(updated)
+        else:
+            await self._stop_worker(wid)
+        return web.json_response({"ok": True, "worker": updated})
+
+    async def handle_delete_worker(self, request: web.Request) -> web.Response:
+        wid = int(request.match_info["id"])
+        await self._stop_worker(wid)
+        deleted = self.store.delete_worker(wid)
+        if not deleted:
+            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+        self._log("WARN", "Worker silindi.", wid)
+        return web.json_response({"ok": True})
+
+    async def handle_logs(self, request: web.Request) -> web.Response:
+        limit = int(request.query.get("limit", "40"))
+        wid_raw = request.query.get("worker_id")
+        worker_id = int(wid_raw) if wid_raw and wid_raw.isdigit() else None
+        return web.json_response({"ok": True, "logs": self.store.list_logs(limit=limit, worker_id=worker_id)})
+
+    async def run(self) -> None:
+        app = web.Application()
+        app.add_routes(
+            [
+                web.get("/status", self.handle_status),
+                web.post("/setup/start", self.handle_setup_start),
+                web.post("/setup/verify", self.handle_setup_verify),
+                web.post("/setup/reset", self.handle_setup_reset),
+                web.get("/channels", self.handle_channels),
+                web.get("/workers", self.handle_list_workers),
+                web.post("/workers", self.handle_create_worker),
+                web.post("/workers/{id:\\d+}/toggle", self.handle_toggle_worker),
+                web.delete("/workers/{id:\\d+}", self.handle_delete_worker),
+                web.get("/logs", self.handle_logs),
+            ]
+        )
+
+        if SOCK_PATH.exists():
+            SOCK_PATH.unlink()
+
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.UnixSite(runner, str(SOCK_PATH))
+        await site.start()
+        try:
+            os.chmod(SOCK_PATH, 0o600)
+        except OSError:
+            pass
+
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+            except NotImplementedError:
+                pass
+
+        await self.startup()
+        log.info("tgworker daemon aktif (%s)", SOCK_PATH)
+
+        try:
+            await self._stop_event.wait()
+        finally:
+            log.info("tgworker daemon kapatılıyor...")
+            await self._stop_all_workers()
+            if self.client:
+                await self.client.disconnect()
+            await runner.cleanup()
+            if SOCK_PATH.exists():
+                try:
+                    SOCK_PATH.unlink()
+                except OSError:
+                    pass
+            self.store.close()
+
+
+def main() -> None:
+    asyncio.run(WorkerDaemon().run())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,10 @@
+data/
+*.session*
+*.db
+*.db-*
+*.sock
+.env
+__pycache__/
+*.py[cod]
+.DS_Store
+*.zip

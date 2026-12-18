@@ -1,0 +1,16 @@
+services:
+  tgworker:
+    build: .
+    container_name: tgworker
+    restart: unless-stopped
+    init: true
+    volumes:
+      - ./data:/app/data
+    environment:
+      - TZ=Europe/Istanbul
+      - TGWORKER_DATA_DIR=/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
