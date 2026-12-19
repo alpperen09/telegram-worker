@@ -10,7 +10,7 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 ## Öne Çıkan Özellikler
 
 - **Paylaşım ve indirme yasaklı kanallarda tam destek**: İçerik koruması (`noforwards`) açık olan kanallardaki videoları orijinal çözünürlüğü, süresi, kapak görüntüsü (thumbnail) ve açıklamasıyla (caption) birlikte hedef kanalınıza kopyalar.
-- **Sıfır-disk aktarım mimarisi**: Korumalı kanallarda dahi diske geçici video dosyası yazmaz; 2 GB / 4 GB büyüklüğündeki videolarda bile yalnızca birkaç MB sabit RAM kullanarak sunucu diskini ve belleğini yormaz.
+- **Sıfır-disk 4×4 paralel boru hattı mimarisi**: Korumalı kanallarda dahi diske geçici video dosyası yazmaz; 4 paralel indirme + 4 paralel 512 KiB yükleme boru hattıyla yüksek aktarım hızı sunarken 500 MB–4 GB büyüklüğündeki videolarda bile yalnızca **~4.6 MB sabit RAM** tüketir ve her aktarımın `MB/sn` hızını loglar.
 - **7/24 arka planda çalışma (Docker Compose)**: Terminal uygulamasından **Güvenli çıkış** yaptığınızda veya SSH bağlantınız koptuğunda tüm aktif workerlar arka planda çalışmaya devam eder.
 - **Opsiyonel Telegram Yönetim Botu & Hata Bildirimleri**:
   - İlk kurulumda veya sonradan **`[6] Telegram yönetim botu ayarları`** üzerinden `@BotFather` tokenı ile eklenebilir.
@@ -46,8 +46,8 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 ### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
 
 ```bash
-curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.1/telegram-worker-v0.1.zip
-unzip telegram-worker-v0.1.zip
+curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.2/telegram-worker-v0.2.zip
+unzip telegram-worker-v0.2.zip
 cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh

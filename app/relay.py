@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from telethon import TelegramClient
@@ -26,8 +28,28 @@ from telethon.tl.types import (
     PhotoSizeProgressive,
 )
 
-PART_SIZE = 512 * 1024  # 512 KiB — Telegram's max/exact MTProto upload part size
+PART_SIZE = 512 * 1024  # 512 KiB — Telegram's max/exact MTProto upload & Telethon direct download chunk size
 BIG_FILE_THRESHOLD = 10 * 1024 * 1024  # 10 MiB
+
+# Option 2 tuning: pipelined parallel chunks over the single MTProto connection.
+# Bounded queue (6 x 512 KiB = 3 MiB) caps peak RAM at ~5-7 MiB even on 2-4 GB videos, with 0 bytes on disk.
+DOWNLOAD_WORKERS = 4
+UPLOAD_WORKERS = 4
+PIPELINE_QUEUE_SIZE = 6
+
+
+@dataclass
+class RelayStats:
+    method: str  # "forwarded" | "streamed"
+    total_bytes: int
+    elapsed_sec: float
+
+    @property
+    def speed_mbps(self) -> float:
+        """Throughput in MiB/s."""
+        if self.elapsed_sec <= 0 or self.total_bytes <= 0:
+            return 0.0
+        return (self.total_bytes / (1024 * 1024)) / self.elapsed_sec
 
 
 def _random_long() -> int:
@@ -57,7 +79,11 @@ def video_filename(msg: Message) -> str:
     return f"video_{msg.id}.mp4"
 
 
-async def _invoke_with_flood(client: TelegramClient, request: Any, log_cb: Callable[[str], None] | None = None) -> Any:
+async def _invoke_with_flood(
+    client: TelegramClient,
+    request: Any,
+    log_cb: Callable[[str], None] | None = None,
+) -> Any:
     for attempt in range(4):
         try:
             return await client(request)
@@ -112,14 +138,17 @@ async def relay_video_zero_disk(
     keep_caption: bool = True,
     progress_cb: Callable[[int, int], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
-) -> str:
+) -> RelayStats:
     """
     Copy a Telegram video directly to target channel with ZERO disk writes.
     1) Unprotected channels: instant server-side ForwardMessagesRequest (drop_author=True).
-    2) Protected (noforwards) channels: stream 512 KiB chunks purely through RAM
-       via iter_download -> SaveBigFilePartRequest / SaveFilePartRequest -> SendMediaRequest.
-    Returns 'forwarded' or 'streamed'.
+    2) Protected (noforwards) channels: Option 2 parallel pipelined MTProto streaming
+       (4x parallel 512 KiB download workers -> bounded 3 MiB RAM queue -> 4x parallel
+       512 KiB upload workers + concurrent thumbnail copy -> SendMediaRequest).
     """
+    started = time.monotonic()
+    size = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
+
     # Tier 1: Zero-byte instant server-side copy for unprotected channels.
     if not source_protected and not getattr(msg, "noforwards", False):
         try:
@@ -135,20 +164,19 @@ async def relay_video_zero_disk(
                 ),
                 log_cb,
             )
-            size = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
             if progress_cb and size > 0:
                 progress_cb(size, size)
-            return "forwarded"
+            return RelayStats("forwarded", size, max(0.001, time.monotonic() - started))
         except (ChatForwardsRestrictedError, MessageIdInvalidError):
             pass
         except Exception as exc:
             if "FORWARDS_RESTRICTED" not in str(exc).upper() and "PROTECTED" not in str(exc).upper():
                 raise
 
-    # Tier 2: Zero-disk streaming MTProto relay (512 KiB chunks purely in RAM).
+    # Tier 2: Option 2 zero-disk parallel pipelined MTProto relay.
     for ref_attempt in range(2):
         try:
-            await _stream_chunks_to_target(
+            total = await _stream_chunks_pipelined(
                 client,
                 msg,
                 dst_entity,
@@ -156,7 +184,7 @@ async def relay_video_zero_disk(
                 progress_cb=progress_cb,
                 log_cb=log_cb,
             )
-            return "streamed"
+            return RelayStats("streamed", total, max(0.001, time.monotonic() - started))
         except FileReferenceExpiredError:
             if ref_attempt >= 1:
                 raise
@@ -165,10 +193,10 @@ async def relay_video_zero_disk(
                 raise
             msg = refreshed
 
-    return "streamed"
+    return RelayStats("streamed", size, max(0.001, time.monotonic() - started))
 
 
-async def _stream_chunks_to_target(
+async def _stream_chunks_pipelined(
     client: TelegramClient,
     msg: Message,
     dst_entity: Any,
@@ -176,7 +204,7 @@ async def _stream_chunks_to_target(
     keep_caption: bool,
     progress_cb: Callable[[int, int], None] | None,
     log_cb: Callable[[str], None] | None,
-) -> None:
+) -> int:
     doc = msg.document
     total_size = int(getattr(doc, "size", 0) or 0)
     if total_size <= 0:
@@ -188,55 +216,133 @@ async def _stream_chunks_to_target(
     total_parts = math.ceil(total_size / PART_SIZE)
     file_id = _random_long()
 
-    # Copy original thumbnail (~15 KiB) in RAM before/alongside video streaming.
-    uploaded_thumb = await _upload_thumb_in_ram(client, msg, log_cb)
+    dl_workers = min(DOWNLOAD_WORKERS, total_parts)
+    ul_workers = min(UPLOAD_WORKERS, total_parts)
 
-    buf = bytearray()
-    part_idx = 0
+    # Copy original thumbnail (~15 KiB) concurrently in RAM while video parts stream.
+    thumb_task = asyncio.create_task(_upload_thumb_in_ram(client, msg, log_cb))
+
+    queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=PIPELINE_QUEUE_SIZE)
     uploaded_bytes = 0
+    uploaded_parts = 0
+    last_report = 0.0
+    first_error: BaseException | None = None
 
-    async def flush_part(part_data: bytes) -> None:
-        nonlocal part_idx, uploaded_bytes
-        if is_big:
-            req = SaveBigFilePartRequest(
-                file_id=file_id,
-                file_part=part_idx,
-                file_total_parts=total_parts,
-                bytes=part_data,
-            )
-        else:
-            req = SaveFilePartRequest(
-                file_id=file_id,
-                file_part=part_idx,
-                bytes=part_data,
-            )
-        await _invoke_with_flood(client, req, log_cb)
-        part_idx += 1
-        uploaded_bytes += len(part_data)
-        if progress_cb:
-            progress_cb(min(uploaded_bytes, total_size), total_size)
+    async def download_worker(worker_idx: int) -> None:
+        nonlocal first_error
+        part_indices = range(worker_idx, total_parts, dl_workers)
+        expected_count = len(part_indices)
+        if expected_count <= 0:
+            return
+        step = 0
+        # Use public iter_download with offset + stride so N workers pull distinct 512 KiB
+        # parts concurrently over Telethon's single MTProto connection with full DC/CDN/fileref handling.
+        stream = client.iter_download(
+            msg.media,
+            offset=worker_idx * PART_SIZE,
+            stride=dl_workers * PART_SIZE,
+            limit=expected_count,
+            chunk_size=PART_SIZE,
+            request_size=PART_SIZE,
+            file_size=total_size,
+        )
+        try:
+            async for raw_chunk in stream:
+                if first_error is not None:
+                    return
+                if step >= expected_count:
+                    break
+                part_idx = worker_idx + step * dl_workers
+                data = bytes(raw_chunk)
+                expected_len = min(PART_SIZE, total_size - part_idx * PART_SIZE)
+                if len(data) != expected_len:
+                    raise RuntimeError(f"Parça boyutu uyuşmadı (part={part_idx}, beklenen={expected_len}, gelen={len(data)})")
+                await queue.put((part_idx, data))
+                step += 1
+        finally:
+            if hasattr(stream, "close"):
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+        if first_error is None and step != expected_count:
+            raise RuntimeError(f"Eksik indirme akışı (worker={worker_idx}, {step}/{expected_count})")
 
-    async for chunk in client.iter_download(msg.media, chunk_size=PART_SIZE, request_size=PART_SIZE):
-        buf.extend(chunk)
-        while len(buf) >= PART_SIZE:
-            part_bytes = bytes(buf[:PART_SIZE])
-            del buf[:PART_SIZE]
-            await flush_part(part_bytes)
-            del part_bytes
+    async def upload_worker() -> None:
+        nonlocal uploaded_bytes, uploaded_parts, last_report
+        while True:
+            item = await queue.get()
+            try:
+                if item is None:
+                    return
+                part_idx, part_data = item
+                if is_big:
+                    req = SaveBigFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=total_parts,
+                        bytes=part_data,
+                    )
+                else:
+                    req = SaveFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        bytes=part_data,
+                    )
+                await _invoke_with_flood(client, req, log_cb)
+                part_len = len(part_data)
+                del part_data  # Release 512 KiB RAM buffer immediately.
+                uploaded_bytes += part_len
+                uploaded_parts += 1
+                if progress_cb:
+                    now = time.monotonic()
+                    if now - last_report >= 0.15 or uploaded_bytes >= total_size:
+                        last_report = now
+                        progress_cb(min(uploaded_bytes, total_size), total_size)
+            finally:
+                queue.task_done()
 
-    if buf:
-        tail = bytes(buf)
-        buf.clear()
-        await flush_part(tail)
-        del tail
+    dl_tasks = [asyncio.create_task(download_worker(i)) for i in range(dl_workers)]
+    ul_tasks = [asyncio.create_task(upload_worker()) for _ in range(ul_workers)]
 
-    if part_idx == 0:
-        raise ValueError("Video verisi okunamadı")
+    async def feed_sentinels() -> None:
+        # Wait for all downloaders; if any fails, abort immediately.
+        await asyncio.gather(*dl_tasks)
+        for _ in range(ul_workers):
+            await queue.put(None)
+
+    feeder = asyncio.create_task(feed_sentinels())
+    all_tasks = [feeder, *ul_tasks]
+    try:
+        done, pending = await asyncio.wait(all_tasks, return_when=asyncio.FIRST_EXCEPTION)
+        for task in done:
+            exc = task.exception()
+            if exc is not None:
+                first_error = exc
+                for t in (*dl_tasks, *ul_tasks, feeder):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*dl_tasks, *ul_tasks, feeder, return_exceptions=True)
+                raise exc
+        if pending:
+            await asyncio.gather(*pending)
+    except BaseException:
+        for t in (*dl_tasks, *ul_tasks, feeder, thumb_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(*dl_tasks, *ul_tasks, feeder, thumb_task, return_exceptions=True)
+        raise
+
+    if uploaded_parts != total_parts:
+        thumb_task.cancel()
+        raise RuntimeError(f"Aktarım eksik kaldı ({uploaded_parts}/{total_parts} parça)")
+
+    uploaded_thumb = await thumb_task
 
     if is_big:
-        input_file: Any = InputFileBig(id=file_id, parts=part_idx, name=fname)
+        input_file: Any = InputFileBig(id=file_id, parts=total_parts, name=fname)
     else:
-        input_file = InputFile(id=file_id, parts=part_idx, name=fname, md5_checksum="")
+        input_file = InputFile(id=file_id, parts=total_parts, name=fname, md5_checksum="")
 
     # Preserve original video dimensions, duration, and streaming flag.
     video_attr = None
@@ -276,3 +382,4 @@ async def _stream_chunks_to_target(
         ),
         log_cb,
     )
+    return total_size

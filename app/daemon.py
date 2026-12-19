@@ -310,7 +310,7 @@ class WorkerDaemon:
                         )
 
                 try:
-                    method = await relay_video_zero_disk(
+                    stats = await relay_video_zero_disk(
                         self.client,
                         msg,
                         src_entity,
@@ -321,8 +321,15 @@ class WorkerDaemon:
                         log_cb=on_log,
                     )
                     self.store.mark_copied(worker_id, int(msg.id), update_checkpoint=is_history)
-                    tag = "anında iletildi" if method == "forwarded" else "sıfır-disk akışla gönderildi"
-                    self._log("INFO", f"#{msg.id} ({fname}) {tag}.", worker_id)
+                    if stats.method == "forwarded":
+                        self._log("INFO", f"#{msg.id} ({fname}) anında iletildi ({stats.elapsed_sec:.1f} sn).", worker_id)
+                    else:
+                        mb = stats.total_bytes / (1024 * 1024)
+                        self._log(
+                            "INFO",
+                            f"#{msg.id} ({fname}) sıfır-disk akışla gönderildi · {mb:.1f} MB · {stats.elapsed_sec:.1f} sn · {stats.speed_mbps:.2f} MB/sn",
+                            worker_id,
+                        )
                     await asyncio.sleep(1.5)
                 except asyncio.CancelledError:
                     raise
