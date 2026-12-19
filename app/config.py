@@ -110,6 +110,39 @@ class StateStore:
             "phone": phone or "",
         }
 
+    def get_bot_config(self) -> dict[str, Any]:
+        token = (self.get_setting("bot_token") or "").strip()
+        username = (self.get_setting("bot_username") or "").strip()
+        admin_raw = (self.get_setting("bot_admin_id") or "").strip()
+        notify_chat = (self.get_setting("bot_notify_chat_id") or "").strip()
+        return {
+            "enabled": bool(token),
+            "token": token,
+            "username": username,
+            "admin_id": int(admin_raw) if admin_raw.lstrip("-").isdigit() else None,
+            "notify_chat_id": notify_chat,
+        }
+
+    def set_bot_config(
+        self,
+        *,
+        token: str,
+        username: str = "",
+        admin_id: int | None = None,
+        notify_chat_id: str = "",
+    ) -> None:
+        self.set_setting("bot_token", token.strip())
+        self.set_setting("bot_username", username.strip())
+        if admin_id is not None:
+            self.set_setting("bot_admin_id", str(int(admin_id)))
+        self.set_setting("bot_notify_chat_id", str(notify_chat_id or "").strip())
+
+    def clear_bot_config(self) -> None:
+        self._conn.execute(
+            "DELETE FROM settings WHERE key IN ('bot_token', 'bot_username', 'bot_admin_id', 'bot_notify_chat_id')"
+        )
+        self._conn.commit()
+
     # --- Workers ---
     def list_workers(self) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT * FROM workers ORDER BY id ASC").fetchall()

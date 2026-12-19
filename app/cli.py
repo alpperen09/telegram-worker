@@ -86,10 +86,19 @@ def render_header(status: dict[str, Any]) -> None:
     else:
         account_line = "[bold yellow]○ Oturum açılmadı[/bold yellow]  [dim]İlk kurulum gerekiyor[/dim]"
 
+    bot = status.get("bot") or {}
+    if bot.get("running"):
+        bot_badge = f"[bold green]● Aktif[/bold green] [dim](@{bot.get('username') or 'bot'})[/dim]"
+    elif bot.get("enabled"):
+        bot_badge = "[yellow]● Başlatılıyor[/yellow]"
+    else:
+        bot_badge = "[dim]○ Kapalı (opsiyonel)[/dim]"
+
     worker_line = (
         f"[cyan]Arka Plan Servisi:[/cyan] [bold green]Çalışıyor[/bold green]   "
         f"[cyan]Worker:[/cyan] [bold white]{status.get('enabled_count', 0)}[/bold white]"
-        f"[dim] / {status.get('worker_count', 0)} aktif[/dim]"
+        f"[dim] / {status.get('worker_count', 0)} aktif[/dim]   "
+        f"[cyan]Bot:[/cyan] {bot_badge}"
     )
 
     body_lines = [
@@ -160,7 +169,8 @@ async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
 
         if res.get("already_authorized"):
             console.print("[bold green]✓ Mevcut Telegram oturumu doğrulandı![/bold green]")
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.8)
+            await maybe_setup_bot_onboarding(api)
             return True
 
         console.print("[green]✓ Doğrulama kodu Telegram uygulamanıza gönderildi.[/green]")
@@ -170,7 +180,8 @@ async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
                 ver = await api.request("POST", "/setup/verify", {"code": code})
             if ver.get("ok"):
                 console.print("[bold green]✓ Telegram hesabına başarıyla giriş yapıldı![/bold green]")
-                await asyncio.sleep(1)
+                await asyncio.sleep(0.8)
+                await maybe_setup_bot_onboarding(api)
                 return True
             if ver.get("need_password"):
                 console.print("[yellow]Hesabınızda İki Adımlı Doğrulama (2FA) aktif.[/yellow]")
@@ -180,7 +191,8 @@ async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
                         ver2 = await api.request("POST", "/setup/verify", {"password": pwd})
                     if ver2.get("ok"):
                         console.print("[bold green]✓ Telegram hesabına başarıyla giriş yapıldı![/bold green]")
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(0.8)
+                        await maybe_setup_bot_onboarding(api)
                         return True
                     console.print(f"[red]Hata:[/red] {ver2.get('error', 'Şifre hatalı.')}")
                 break
@@ -188,6 +200,133 @@ async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
 
         if not Confirm.ask("Giriş işlemini baştan denemek ister misiniz?", default=True):
             return False
+
+
+async def configure_bot_flow(api: DaemonAPI, *, ask_token: bool = True) -> None:
+    console.print(
+        Panel(
+            "[bold]Telegram Yönetim Botu (Opsiyonel)[/bold]\n\n"
+            "1. Telegram'da [cyan]@BotFather[/cyan] ile yeni bir bot oluşturun ([bold]/newbot[/bold]) ve token alın.\n"
+            "2. Bot yalnızca [bold]kendi Telegram hesabınızın ID'sine[/bold] yanıt verir (başkaları erişemez).\n"
+            "3. Hata ve aktarım bildirimleri doğrudan bot sohbetine veya isteğe bağlı bir bildirim kanalına gider.",
+            title="Yönetim Botu Kurulumu",
+            border_style="cyan",
+            box=box.ROUNDED,
+        )
+    )
+    payload: dict[str, Any] = {}
+    if ask_token:
+        token = Prompt.ask("[cyan]Bot Token (@BotFather'dan alınan, iptal için boş bırakın)[/cyan]", default="").strip()
+        if not token:
+            console.print("[yellow]Bot kurulumu atlandı.[/yellow]")
+            return
+        payload["token"] = token
+
+    notify_chat = Prompt.ask(
+        "[cyan]Bildirim kanalı ID/@kanal (botla özel sohbet için boş bırakıp Enter'a basın)[/cyan]",
+        default="",
+    ).strip()
+    payload["notify_chat_id"] = notify_chat
+
+    with console.status("[cyan]Bot doğrulanıyor ve başlatılıyor...[/cyan]"):
+        res = await api.request("POST", "/bot/configure", payload)
+
+    if not res.get("ok"):
+        console.print(f"[bold red]Hata:[/bold red] {res.get('error', 'Bot ayarlanamadı.')}")
+        pause_enter()
+        return
+
+    bot = res.get("bot") or {}
+    uname = bot.get("username") or "bot"
+    target_desc = bot.get("notify_chat_id") or f"Özel sohbet (Admin ID: {bot.get('admin_id')})"
+    console.print(
+        Panel(
+            f"[bold green]✓ Yönetim botu aktif edildi: @{uname}[/bold green]\n"
+            f"[bold]Bildirim hedefi:[/bold] {target_desc}\n\n"
+            f"[yellow]Önemli:[/yellow] Telegram'da [bold cyan]@{uname}[/bold cyan] botunu açıp [bold]/start[/bold] tuşuna basın"
+            + (" (ayrı bildirim kanalı girdiyseniz botu o kanala yönetici ekleyin)." if bot.get("notify_chat_id") else "."),
+            border_style="green",
+            box=box.ROUNDED,
+        )
+    )
+    if Confirm.ask("[cyan]Şimdi test bildirimi gönderilsin mi?[/cyan]", default=True):
+        with console.status("[cyan]Test bildirimi gönderiliyor...[/cyan]"):
+            test_res = await api.request("POST", "/bot/test")
+        if test_res.get("ok"):
+            console.print("[bold green]✓ Test bildirimi gönderildi! Telegram'ınızı kontrol edin.[/bold green]")
+        else:
+            console.print(f"[bold yellow]Test bildirimi gönderilemedi:[/bold yellow] {test_res.get('error', '')}")
+    pause_enter()
+
+
+async def maybe_setup_bot_onboarding(api: DaemonAPI) -> None:
+    bot_res = await api.request("GET", "/bot")
+    if (bot_res.get("bot") or {}).get("enabled"):
+        return
+    if Confirm.ask(
+        "[cyan]Telefondan yönetim ve hata bildirimleri için Telegram Yönetim Botu eklemek ister misiniz? (Opsiyonel)[/cyan]",
+        default=False,
+    ):
+        await configure_bot_flow(api, ask_token=True)
+
+
+async def action_bot_settings(api: DaemonAPI) -> None:
+    while True:
+        res = await api.request("GET", "/bot")
+        bot = res.get("bot") or {}
+        console.clear()
+        status_str = (
+            f"[bold green]● Aktif (@{bot.get('username') or 'bot'})[/bold green]"
+            if bot.get("running")
+            else ("[yellow]● Yapılandırıldı (başlatılıyor)[/yellow]" if bot.get("enabled") else "[dim]○ Kapalı[/dim]")
+        )
+        notify_str = bot.get("notify_chat_id") or f"Bot özel sohbeti (ID: {bot.get('admin_id') or '-'})"
+        console.print(
+            Panel(
+                f"[bold]Durum:[/bold] {status_str}\n"
+                f"[bold]Bot Token:[/bold] {bot.get('token_masked') or '-'}\n"
+                f"[bold]Yetkili Admin ID:[/bold] {bot.get('admin_id') or '-'}\n"
+                f"[bold]Bildirim Hedefi:[/bold] {notify_str}",
+                title="Telegram Yönetim Botu Ayarları",
+                border_style="cyan",
+                box=box.ROUNDED,
+            )
+        )
+        menu = Text()
+        menu.append("  [1] ", style="bold yellow")
+        menu.append("Bot Token ekle / değiştir\n", style="bold white")
+        if bot.get("enabled"):
+            menu.append("  [2] ", style="bold yellow")
+            menu.append("Bildirim kanalını değiştir (DM veya kanal ID)\n", style="bold white")
+            menu.append("  [3] ", style="bold yellow")
+            menu.append("Test bildirimi gönder\n", style="bold white")
+            menu.append("  [4] ", style="bold red")
+            menu.append("Yönetim botunu kapat ve kaldır\n", style="red")
+        menu.append("  [0] ", style="bold green")
+        menu.append("Ana menüye dön", style="green")
+        console.print(Panel(menu, border_style="blue", box=box.ROUNDED))
+
+        valid = ["0", "1", "2", "3", "4"] if bot.get("enabled") else ["0", "1"]
+        choice = Prompt.ask("[cyan]Seçiminiz[/cyan]", choices=valid, default="0")
+        if choice == "0":
+            return
+        if choice == "1":
+            await configure_bot_flow(api, ask_token=True)
+        elif choice == "2":
+            await configure_bot_flow(api, ask_token=False)
+        elif choice == "3":
+            with console.status("[cyan]Test bildirimi gönderiliyor...[/cyan]"):
+                test_res = await api.request("POST", "/bot/test")
+            if test_res.get("ok"):
+                console.print("[bold green]✓ Test bildirimi başarıyla gönderildi![/bold green]")
+            else:
+                console.print(f"[bold red]Hata:[/bold red] {test_res.get('error', 'Gönderilemedi.')}")
+            pause_enter()
+        elif choice == "4":
+            if Confirm.ask("[bold red]Yönetim botu kapatılıp token silinsin mi?[/bold red]", default=False):
+                await api.request("POST", "/bot/disable")
+                console.print("[yellow]Yönetim botu kapatıldı.[/yellow]")
+                await asyncio.sleep(0.8)
 
 
 def pick_channel(
@@ -587,11 +726,13 @@ async def run_cli() -> None:
             menu.append("Logları görüntüle\n", style="bold white")
             menu.append("  [5] ", style="bold yellow")
             menu.append("Telegram hesap / API ayarları\n", style="bold white")
+            menu.append("  [6] ", style="bold yellow")
+            menu.append("Telegram yönetim botu ayarları\n", style="bold white")
             menu.append("  [0] ", style="bold green")
             menu.append("Güvenli çıkış (arka planda çalışmaya devam et)", style="green")
 
             console.print(Panel(menu, title="Ana Menü", border_style="cyan", box=box.ROUNDED, padding=(1, 1)))
-            choice = Prompt.ask("[bold cyan]Seçiminiz[/bold cyan]", choices=["0", "1", "2", "3", "4", "5"], default="2")
+            choice = Prompt.ask("[bold cyan]Seçiminiz[/bold cyan]", choices=["0", "1", "2", "3", "4", "5", "6"], default="2")
 
             if choice == "1":
                 await action_add_worker(api)
@@ -603,6 +744,8 @@ async def run_cli() -> None:
                 await action_view_logs(api)
             elif choice == "5":
                 await action_account_settings(api, status)
+            elif choice == "6":
+                await action_bot_settings(api)
             elif choice == "0":
                 print_safe_exit()
                 return

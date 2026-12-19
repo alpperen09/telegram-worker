@@ -1,6 +1,6 @@
 # telegram-worker
 
-Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** doğrudan kendi Telegram kanalınıza kopyalayan, Linux sunucular için **Docker Compose** tabanlı 7/24 çalışan terminal aracı.
+Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** doğrudan kendi Telegram kanalınıza kopyalayan, Linux sunucular için **Docker Compose** tabanlı 7/24 çalışan terminal aracı ve opsiyonel **Telegram yönetim botu**.
 
 > **Paylaşım, iletme ve indirmenin yasak olduğu (içerik korumalı / `noforwards`) kanallarda da sorunsuz çalışır.**  
 > Korumalı kanallardaki videoları bilgisayarınıza veya sunucu diskine indirmeden, yalnızca RAM üzerinden **512 KiB**’lık parçalar halinde doğrudan hedef kanalınıza aktarır. Korumasız kanallarda ise sıfır trafikle anında sunucu-içi kopyalama yapar.
@@ -12,6 +12,11 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 - **Paylaşım ve indirme yasaklı kanallarda tam destek**: İçerik koruması (`noforwards`) açık olan kanallardaki videoları orijinal çözünürlüğü, süresi, kapak görüntüsü (thumbnail) ve açıklamasıyla (caption) birlikte hedef kanalınıza kopyalar.
 - **Sıfır-disk aktarım mimarisi**: Korumalı kanallarda dahi diske geçici video dosyası yazmaz; 2 GB / 4 GB büyüklüğündeki videolarda bile yalnızca birkaç MB sabit RAM kullanarak sunucu diskini ve belleğini yormaz.
 - **7/24 arka planda çalışma (Docker Compose)**: Terminal uygulamasından **Güvenli çıkış** yaptığınızda veya SSH bağlantınız koptuğunda tüm aktif workerlar arka planda çalışmaya devam eder.
+- **Opsiyonel Telegram Yönetim Botu & Hata Bildirimleri**:
+  - İlk kurulumda veya sonradan **`[6] Telegram yönetim botu ayarları`** üzerinden `@BotFather` tokenı ile eklenebilir.
+  - Otomatik olarak **yalnızca kendi Telegram hesabınızın ID’sine kilitlenir**; başka kullanıcılar bota erişemez.
+  - Telefondan butonlarla yeni worker ekleyebilir, workerları görüntüleyip duraklatabilir/silebilir ve logları okuyabilirsiniz.
+  - Video aktarım hatası, kanal çözümleme hatası, hız sınırı (`FloodWait`) veya geçmiş tarama tamamlandığında anında bot sohbetine (veya seçtiğiniz ayrı bir bildirim kanalına) bildirim gönderir.
 - **Çoklu worker yönetimi**:
   - **Yeni worker ekle**: Bağlı Telegram hesabındaki tüm kanalları/grupları listeler (arama destekli); önce kaynak kanalı, sonra yazma yetkinizin olduğu hedef kanalı seçmenizi ister.
   - **Workerları görüntüle & yönet**: Anlık durum, aktarılan/hata sayıları, canlı yüzde ilerlemesi, duraklat/devam ettir ve worker bazlı loglar.
@@ -41,8 +46,8 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 ### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
 
 ```bash
-curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.0/telegram-worker-v0.0.zip
-unzip telegram-worker-v0.0.zip
+curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.1/telegram-worker-v0.1.zip
+unzip telegram-worker-v0.1.zip
 cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh
@@ -68,7 +73,8 @@ chmod +x startcli.sh
 1. `Telegram API ID` ve `Telegram API Hash` bilgilerinizi girin.
 2. Uluslararası formatta telefon numaranızı girin (örn. `+905551112233`).
 3. Telegram uygulamanıza gelen doğrulama kodunu girin (hesabınızda İki Adımlı Doğrulama / 2FA açıksa şifrenizi de soracaktır).
-4. Giriş tamamlandığında oturum sunucudaki `./data/` klasörüne kaydedilir; sonraki açılışlarda tekrar sorulmaz.
+4. İsteğe bağlı olarak hemen ardından **Telegram Yönetim Botu** tokenınızı ekleyebilir veya atlayıp sonradan ana menüden ekleyebilirsiniz.
+5. Giriş tamamlandığında oturum sunucudaki `./data/` klasörüne kaydedilir; sonraki açılışlarda tekrar sorulmaz.
 
 ### 2. Yeni Worker Ekleme
 Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
@@ -84,10 +90,18 @@ Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
 - **`[3] Worker sil`**: İstediğiniz worker’ı ID’sini girerek anında durdurup silebilirsiniz.
 - **`[4] Logları görüntüle`**: Sistem ve aktarım loglarını renkli tablo olarak izlersiniz.
 
-### 4. Güvenli Çıkış (Arka Planda Çalışmaya Devam Et)
+### 4. Telegram Yönetim Botu Kurulumu (Opsiyonel)
+Telefondan SSH açmadan worker yönetmek ve hata/tamamlanma bildirimleri almak için:
+1. Telegram’da `@BotFather` ile `/newbot` yazıp bir **Bot Token** alın.
+2. Oluşturduğunuz bota girip bir kez **`/start`** tuşuna basın *(ayrı bir bildirim kanalı kullanacaksanız botu o kanala yönetici olarak ekleyin)*.
+3. `./startcli.sh` ana menüsünden **`[6] Telegram yönetim botu ayarları`** → **`[1] Bot Token ekle / değiştir`** adımlarını izleyin ve **Test bildirimi** ile doğrulayın.
+
+**Bot komutları:** `/start` (ana panel), `/workers` (worker listesi ve kontrol), `/add` (yeni worker ekleme sihirbazı), `/logs` (son loglar), `/status` (sistem durumu).
+
+### 5. Güvenli Çıkış (Arka Planda Çalışmaya Devam Et)
 İşiniz bittiğinde ana menüden **`[0] Güvenli çıkış`** seçeneğini seçin (veya `Ctrl+C` yapın):
 - Yalnızca terminal yönetim ekranı kapanır.
-- Docker Compose içindeki **`tgworker`** servisi ve tüm aktif workerlar **arka planda kesintisiz çalışmaya devam eder**.
+- Docker Compose içindeki **`tgworker`** servisi, yönetim botu ve tüm aktif workerlar **arka planda kesintisiz çalışmaya devam eder**.
 - SSH bağlantınızı güvenle kapatabilirsiniz. Yönetim ekranına tekrar girmek istediğinizde `./startcli.sh` çalıştırmanız yeterlidir.
 
 ---
@@ -115,7 +129,8 @@ docker compose down
 
 ## Gizlilik ve Güvenlik
 
-- Tüm oturum dosyaları (`session.session`), API bilgileri ve worker veritabanı (`state.db`) **yalnızca kendi sunucunuzdaki `./data/` klasöründe** (`chmod 700`) saklanır.
+- Tüm oturum dosyaları (`session.session`), API bilgileri, bot tokenı ve worker veritabanı (`state.db`) **yalnızca kendi sunucunuzdaki `./data/` klasöründe** (`chmod 700`) saklanır.
+- Yönetim botu yalnızca giriş yapan Telegram hesabının ID’sine yanıt verir; yetkisiz kullanıcıların komutları görmezden gelinir.
 - CLI ile arka plan servisi yalnızca yerel Unix soketi (`/app/data/control.sock`) üzerinden haberleşir; dışarıya hiçbir ağ portu açılmaz.
 - Üçüncü parti hiçbir sunucu, analitik veya dış servis kullanılmaz.
 - Yalnızca erişim ve paylaşım hakkına sahip olduğunuz içerikler için kullanın.
