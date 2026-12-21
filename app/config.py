@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .i18n import DEFAULT_LANG, normalize_lang
+
 DATA_DIR = Path(os.environ.get("TGWORKER_DATA_DIR", "/app/data"))
 DB_PATH = DATA_DIR / "state.db"
 SESSION_PATH = DATA_DIR / "session"
@@ -99,8 +101,18 @@ class StateStore:
         self._conn.commit()
 
     def clear_settings(self) -> None:
+        lang = self.get_language()
         self._conn.execute("DELETE FROM settings")
+        self._conn.execute("INSERT INTO settings (key, value) VALUES ('lang', ?)", (lang,))
         self._conn.commit()
+
+    def get_language(self) -> str:
+        return normalize_lang(self.get_setting("lang", DEFAULT_LANG))
+
+    def set_language(self, lang: str) -> str:
+        clean = normalize_lang(lang)
+        self.set_setting("lang", clean)
+        return clean
 
     def get_credentials(self) -> dict[str, Any] | None:
         api_id = self.get_setting("api_id")

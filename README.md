@@ -27,7 +27,8 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
   - **Sadece yeni gelen videolar**: Kanalı canlı izler, yeni video paylaşıldıkça anında kopyalar.
   - **Sadece geçmiş videolar**: Tek seferlik arşiv aktarımı yapar.
 - **Kaldığı yerden devam ve mükerrer koruma**: Sunucu veya konteyner yeniden başlasa bile kopyalanan video ID’leri SQLite veritabanında tutulduğu için aynı video tekrar gönderilmez.
-- **Güzel ve sade terminal arayüzü**: `startcli.sh` üzerinden renkli, tablolu ve Türkçe etkileşimli yönetim ekranı.
+- **Türkçe & İngilizce dil desteği**: `startcli.sh` ana menüsündeki **`[7] Dil / Language`** seçeneğiyle (ve ilk kurulumda) Türkçe ve İngilizce arasında anında geçiş yapılabilir; seçim SQLite’a kaydedilir ve CLI, arka plan servisi ile Telegram yönetim botunu eşzamanlı günceller.
+- **Güzel ve sade terminal arayüzü**: `startcli.sh` üzerinden renkli, tablolu, etkileşimli yönetim ekranı.
 
 ---
 
@@ -47,8 +48,8 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 ### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
 
 ```bash
-curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.3/telegram-worker-v0.3.zip
-unzip telegram-worker-v0.3.zip
+curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.4/telegram-worker-v0.4.zip
+unzip telegram-worker-v0.4.zip
 cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh
@@ -90,6 +91,7 @@ Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
 - **`[2] Workerları görüntüle & yönet`**: Tüm workerların durumunu, aktarılan/hatalı video sayısını ve anlık yüzde ilerlemesini gösterir. Aynı ekrandan `r` ile yenileyebilir, `p` ile worker duraklatıp devam ettirebilir, `a` ile worker adını durdurmadan değiştirebilir, `l` ile worker loglarını inceleyebilirsiniz.
 - **`[3] Worker sil`**: İstediğiniz worker’ı ID’sini girerek anında durdurup silebilirsiniz.
 - **`[4] Logları görüntüle`**: Sistem ve aktarım loglarını renkli tablo olarak izlersiniz.
+- **`[7] Dil / Language`**: Türkçe ve İngilizce arayüz dili arasında anında geçiş yapabilirsiniz (CLI, servis ve Telegram yönetim botu birlikte güncellenir).
 
 ### 4. Telegram Yönetim Botu Kurulumu (Opsiyonel)
 Telefondan SSH açmadan worker yönetmek ve hata/tamamlanma bildirimleri almak için:

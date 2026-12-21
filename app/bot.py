@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from .i18n import bot_phase_badge, mode_label, t
+
 if TYPE_CHECKING:
     from .daemon import WorkerDaemon
 
@@ -15,23 +17,6 @@ log = logging.getLogger("tgworker.bot")
 
 BOT_API_BASE = "https://api.telegram.org"
 PAGE_SIZE = 8
-
-MODE_LABELS = {
-    "both": "Geçmiş + Yeni",
-    "live": "Sadece Yeni",
-    "history": "Sadece Geçmiş",
-}
-
-PHASE_ICONS = {
-    "starting": "🟡 Başlıyor",
-    "history": "🔵 Geçmiş taranıyor",
-    "live": "🟢 Canlı dinliyor",
-    "copying": "⬆️ Aktarılıyor",
-    "completed": "✅ Tamamlandı",
-    "paused": "⏸️ Duraklatıldı",
-    "idle": "⚪ Bekliyor",
-    "error": "🔴 Hata",
-}
 
 
 def _esc(text: Any) -> str:
@@ -51,11 +36,11 @@ def _scrub(text: str, token: str) -> str:
     return text.replace(token, "[bot-token]") if token else text
 
 
-async def verify_bot_token(token: str) -> dict[str, Any]:
+async def verify_bot_token(token: str, *, lang: str = "tr") -> dict[str, Any]:
     """Verify a Bot API token via getMe without starting long polling."""
     clean = token.strip()
     if not clean or ":" not in clean:
-        return {"ok": False, "error": "Geçersiz Bot Token formatı (örn. 123456:AAH...)."}
+        return {"ok": False, "error": t(lang, "bot_invalid_token_fmt")}
     timeout = aiohttp.ClientTimeout(total=15)
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -106,6 +91,15 @@ class ManagementBot:
     def running(self) -> bool:
         return self._running and self._task is not None and not self._task.done()
 
+    def _t(self, key: str, **kwargs: Any) -> str:
+        return t(self.daemon.lang, key, **kwargs)
+
+    def _mode(self, mode: str) -> str:
+        return mode_label(self.daemon.lang, mode)
+
+    def _phase(self, phase: str) -> str:
+        return bot_phase_badge(self.daemon.lang, phase)
+
     def _effective_notify_chat(self) -> str | int:
         if self.notify_chat_id:
             if self.notify_chat_id.lstrip("-").isdigit():
@@ -130,6 +124,24 @@ class ManagementBot:
         except Exception as exc:
             raise RuntimeError(_scrub(str(exc), self.token)) from exc
 
+    async def refresh_commands(self) -> None:
+        try:
+            await self._api(
+                "setMyCommands",
+                {
+                    "commands": [
+                        {"command": "start", "description": self._t("cmd_start")},
+                        {"command": "workers", "description": self._t("cmd_workers")},
+                        {"command": "add", "description": self._t("cmd_add")},
+                        {"command": "logs", "description": self._t("cmd_logs")},
+                        {"command": "status", "description": self._t("cmd_status")},
+                    ]
+                },
+                timeout_sec=15,
+            )
+        except Exception as exc:
+            log.warning("setMyCommands failed: %s", exc)
+
     async def start(self) -> None:
         if self.running:
             return
@@ -138,23 +150,11 @@ class ManagementBot:
         try:
             me = await self._api("getMe", timeout_sec=15)
             self.username = me.get("username") or self.username
-            await self._api(
-                "setMyCommands",
-                {
-                    "commands": [
-                        {"command": "start", "description": "Ana kontrol paneli"},
-                        {"command": "workers", "description": "Workerları listele ve yönet"},
-                        {"command": "add", "description": "Yeni worker ekle"},
-                        {"command": "logs", "description": "Son logları görüntüle"},
-                        {"command": "status", "description": "Sistem ve aktarım durumu"},
-                    ]
-                },
-                timeout_sec=15,
-            )
+            await self.refresh_commands()
         except Exception as exc:
-            log.warning("Yönetim botu başlatılırken ön ayar uyarısı: %s", exc)
+            log.warning("Management bot pre-config warning: %s", exc)
         self._task = asyncio.create_task(self._poll_loop(), name="tgworker-bot")
-        log.info("Yönetim botu aktif: @%s (admin=%s)", self.username or "?", self.admin_id)
+        log.info("Management bot active: @%s (admin=%s)", self.username or "?", self.admin_id)
 
     async def stop(self) -> None:
         self._running = False
@@ -178,7 +178,7 @@ class ManagementBot:
     ) -> dict[str, Any]:
         """Send a proactive notification (error, completion, startup, test) to the configured chat."""
         if not self.token:
-            return {"ok": False, "error": "Bot yapılandırılmamış."}
+            return {"ok": False, "error": self._t("bot_not_configured")}
         if throttle_key and throttle_sec > 0:
             now = time.monotonic()
             last = self._last_error_notify.get(throttle_key, 0.0)
@@ -201,7 +201,7 @@ class ManagementBot:
             return {"ok": True}
         except Exception as exc:
             msg = str(exc)
-            log.warning("Bot bildirimi gönderilemedi (%s): %s", target, msg)
+            log.warning("Failed to send bot notification (%s): %s", target, msg)
             return {"ok": False, "error": msg}
 
     async def _poll_loop(self) -> None:
@@ -221,11 +221,11 @@ class ManagementBot:
                     try:
                         await self._handle_update(upd)
                     except Exception as exc:
-                        log.warning("Bot güncelleme işleme hatası: %s", exc)
+                        log.warning("Bot update handling error: %s", exc)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
-                log.warning("Bot polling hatası (5 sn sonra tekrar): %s", exc)
+                log.warning("Bot polling error (retrying in 5s): %s", exc)
                 await asyncio.sleep(5)
 
     def _is_authorized_user(self, user_obj: dict[str, Any] | None) -> bool:
@@ -240,7 +240,7 @@ class ManagementBot:
             cb = upd["callback_query"]
             if not self._is_authorized_user(cb.get("from")):
                 try:
-                    await self._api("answerCallbackQuery", {"callback_query_id": cb["id"], "text": "Yetkisiz erişim.", "show_alert": True})
+                    await self._api("answerCallbackQuery", {"callback_query_id": cb["id"], "text": self._t("bot_unauthorized"), "show_alert": True})
                 except Exception:
                     pass
                 return
@@ -411,30 +411,34 @@ class ManagementBot:
         st = self.daemon.build_status_payload()
         acc = st.get("account") or {}
         uname = f"@{acc['username']}" if acc.get("username") else acc.get("phone", "")
-        acc_str = f"🟢 {_esc(acc.get('name', '-'))} ({_esc(uname)})" if st.get("authorized") else "🟡 Oturum açık değil"
+        acc_str = f"🟢 {_esc(acc.get('name', '-'))} ({_esc(uname)})" if st.get("authorized") else self._t("bot_session_closed")
 
         lines = [
-            "🤖 <b>tgworker Yönetim Paneli</b>",
+            self._t("bot_panel_title"),
             "",
-            f"<b>Hesap:</b> {acc_str}",
-            f"<b>Workerlar:</b> {st.get('enabled_count', 0)} aktif / {st.get('worker_count', 0)} toplam",
+            self._t("bot_account_label", acc=acc_str),
+            self._t("bot_workers_label", active=st.get("enabled_count", 0), total=st.get("worker_count", 0)),
         ]
         transfers = st.get("active_transfers") or []
         if transfers:
-            t = transfers[0]
+            tr = transfers[0]
             lines.append(
-                f"<b>Aktif Aktarım:</b> W#{t['worker_id']} · {_esc(t.get('current_file', ''))} "
-                f"<b>%{t.get('progress_pct', 0)}</b>"
+                self._t(
+                    "bot_active_transfer",
+                    wid=tr["worker_id"],
+                    fname=_esc(tr.get("current_file", "")),
+                    pct=tr.get("progress_pct", 0),
+                )
             )
         kb = [
-            [{"text": "➕ Yeni Worker Ekle", "callback_data": "add:start"}],
+            [{"text": self._t("btn_add_worker"), "callback_data": "add:start"}],
             [
-                {"text": "📋 Workerlar", "callback_data": "workers"},
-                {"text": "📊 Durum", "callback_data": "status"},
+                {"text": self._t("btn_workers"), "callback_data": "workers"},
+                {"text": self._t("btn_status"), "callback_data": "status"},
             ],
             [
-                {"text": "📜 Son Loglar", "callback_data": "logs"},
-                {"text": "🔄 Yenile", "callback_data": "menu"},
+                {"text": self._t("btn_logs"), "callback_data": "logs"},
+                {"text": self._t("btn_refresh"), "callback_data": "menu"},
             ],
         ]
         await self._send_or_edit(chat_id, "\n".join(lines), kb, message_id=message_id)
@@ -445,25 +449,26 @@ class ManagementBot:
         total_copied = sum(int(w.get("copied_count", 0)) for w in workers)
         total_failed = sum(int(w.get("failed_count", 0)) for w in workers)
         lines = [
-            "📊 <b>Sistem Durumu</b>",
+            self._t("bot_status_title"),
             "",
-            f"<b>Telegram Oturumu:</b> {'🟢 Bağlı' if st.get('authorized') else '🔴 Bağlı değil'}",
-            f"<b>Aktif Worker:</b> {st.get('enabled_count', 0)} / {st.get('worker_count', 0)}",
-            f"<b>Toplam Aktarılan Video:</b> {total_copied}",
-            f"<b>Toplam Hata:</b> {total_failed}",
-            f"<b>Bildirim Hedefi:</b> <code>{_esc(self._effective_notify_chat())}</code>",
+            self._t("bot_tg_session", state=self._t("bot_connected") if st.get("authorized") else self._t("bot_disconnected")),
+            self._t("bot_active_workers", active=st.get("enabled_count", 0), total=st.get("worker_count", 0)),
+            self._t("bot_total_copied", count=total_copied),
+            self._t("bot_total_failed", count=total_failed),
+            self._t("bot_notify_target", target=_esc(self._effective_notify_chat())),
         ]
         transfers = st.get("active_transfers") or []
         if transfers:
             lines.append("")
-            lines.append("<b>Aktif Aktarımlar:</b>")
-            for t in transfers:
+            lines.append(self._t("bot_active_transfers"))
+            for tr in transfers:
+                prog = self._t("bot_worker_prog", pct=tr.get("progress_pct", 0)).strip()
                 lines.append(
-                    f"• W#{t['worker_id']}: {_esc(t.get('current_file', ''))} — "
-                    f"<b>%{t.get('progress_pct', 0)}</b> ({_fmt_bytes(t.get('done_bytes', 0))} / {_fmt_bytes(t.get('total_bytes', 0))})"
+                    f"• W#{tr['worker_id']}: {_esc(tr.get('current_file', ''))} — "
+                    f"{prog} ({_fmt_bytes(tr.get('done_bytes', 0))} / {_fmt_bytes(tr.get('total_bytes', 0))})"
                 )
         kb = [
-            [{"text": "🔄 Yenile", "callback_data": "status"}, {"text": "🏠 Ana Menü", "callback_data": "menu"}],
+            [{"text": self._t("btn_refresh"), "callback_data": "status"}, {"text": self._t("btn_main_menu"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, "\n".join(lines), kb, message_id=message_id)
 
@@ -471,12 +476,12 @@ class ManagementBot:
         workers = self.daemon.build_workers_payload()
         if not workers:
             kb = [
-                [{"text": "➕ Yeni Worker Ekle", "callback_data": "add:start"}],
-                [{"text": "🏠 Ana Menü", "callback_data": "menu"}],
+                [{"text": self._t("btn_add_worker"), "callback_data": "add:start"}],
+                [{"text": self._t("btn_main_menu"), "callback_data": "menu"}],
             ]
             await self._send_or_edit(
                 chat_id,
-                "📋 <b>Worker Listesi</b>\n\nHenüz kayıtlı worker yok.",
+                self._t("bot_no_workers"),
                 kb,
                 message_id=message_id,
             )
@@ -486,11 +491,11 @@ class ManagementBot:
         total_copied = sum(int(w.get("copied_count", 0)) for w in workers)
         total_failed = sum(int(w.get("failed_count", 0)) for w in workers)
 
-        summary = f"<i>{active_count} aktif / {len(workers)} toplam · ✅ {total_copied} video</i>"
+        summary = self._t("bot_summary_videos", active=active_count, total=len(workers), copied=total_copied)
         if total_failed:
-            summary += f"<i> · ❌ {total_failed} hata</i>"
+            summary += self._t("bot_summary_errors", failed=total_failed)
 
-        header = f"📋 <b>Worker Listesi</b>\n{summary}"
+        header = f"{self._t('bot_workers_title')}\n{summary}"
         cards: list[str] = []
         kb: list[list[dict[str, str]]] = []
         status_dots = {
@@ -509,11 +514,11 @@ class ManagementBot:
         for w in workers:
             rt = w.get("runtime") or {}
             phase = rt.get("phase", "idle")
-            badge = PHASE_ICONS.get(phase, phase)
+            badge = self._phase(phase)
             dot = status_dots.get(phase, "⚙️")
             lock = "🔒 " if w.get("source_protected") else ""
-            prog = f" <b>%{rt.get('progress_pct', 0)}</b>" if phase == "copying" else ""
-            mode_lbl = MODE_LABELS.get(w.get("mode", ""), w.get("mode", ""))
+            prog = self._t("bot_worker_prog", pct=rt.get("progress_pct", 0)) if phase == "copying" else ""
+            mode_lbl = self._mode(w.get("mode", ""))
 
             default_route = f"{w['source_title']} → {w['target_title']}"
             name_raw = (w.get("name") or "").strip()
@@ -547,10 +552,10 @@ class ManagementBot:
 
         parts = [header, *cards]
         if omitted:
-            parts.append(f"<i>… ve {omitted} worker daha (aşağıdaki butonlardan seçin)</i>")
+            parts.append(self._t("bot_omitted_workers", count=omitted))
 
-        kb.append([{"text": "➕ Yeni Worker", "callback_data": "add:start"}, {"text": "🔄 Yenile", "callback_data": "workers"}])
-        kb.append([{"text": "🏠 Ana Menü", "callback_data": "menu"}])
+        kb.append([{"text": self._t("btn_new_worker"), "callback_data": "add:start"}, {"text": self._t("btn_refresh"), "callback_data": "workers"}])
+        kb.append([{"text": self._t("btn_main_menu"), "callback_data": "menu"}])
         await self._send_or_edit(chat_id, "\n\n".join(parts), kb, message_id=message_id)
 
     async def _show_worker_detail(self, chat_id: int, worker_id: int, *, message_id: int | None = None) -> None:
@@ -561,37 +566,42 @@ class ManagementBot:
             return
         rt = w.get("runtime") or {}
         phase = rt.get("phase", "idle")
-        badge = PHASE_ICONS.get(phase, phase)
+        badge = self._phase(phase)
         lines = [
-            f"⚙️ <b>Worker #{w['id']} · {_esc(w['name'])}</b>",
+            self._t("bot_worker_detail_title", wid=w["id"], name=_esc(w["name"])),
             "",
-            f"<b>Kaynak:</b> {'🔒 ' if w.get('source_protected') else ''}{_esc(w['source_title'])} (<code>{w['source_id']}</code>)",
-            f"<b>Hedef:</b> {_esc(w['target_title'])} (<code>{w['target_id']}</code>)",
-            f"<b>Mod:</b> {MODE_LABELS.get(w['mode'], w['mode'])}",
-            f"<b>Açıklama (Caption):</b> {'Korunuyor' if w.get('keep_caption') else 'Kaldırılıyor'}",
-            f"<b>Blur / Spoiler:</b> {'Kaldırılıyor' if w.get('strip_spoiler') else 'Korunuyor'}",
-            f"<b>Durum:</b> {badge}",
-            f"<b>Aktarılan / Hata:</b> ✅ {w.get('copied_count', 0)} / ❌ {w.get('failed_count', 0)}",
+            self._t("bot_src_label", lock="🔒 " if w.get("source_protected") else "", title=_esc(w["source_title"]), cid=w["source_id"]),
+            self._t("bot_dst_label", title=_esc(w["target_title"]), cid=w["target_id"]),
+            self._t("bot_mode_label", mode=self._mode(w["mode"])),
+            self._t("bot_caption_label", val=self._t("val_keeping") if w.get("keep_caption") else self._t("val_removing")),
+            self._t("bot_spoiler_label", val=self._t("val_removing") if w.get("strip_spoiler") else self._t("val_keeping")),
+            self._t("bot_state_label", badge=badge),
+            self._t("bot_stats_label", copied=w.get("copied_count", 0), failed=w.get("failed_count", 0)),
         ]
         if phase == "copying":
             lines.append(
-                f"<b>Anlık Aktarım:</b> {_esc(rt.get('current_file', ''))} — "
-                f"<b>%{rt.get('progress_pct', 0)}</b> ({_fmt_bytes(rt.get('done_bytes', 0))} / {_fmt_bytes(rt.get('total_bytes', 0))})"
+                self._t(
+                    "bot_current_transfer",
+                    fname=_esc(rt.get("current_file", "")),
+                    pct=rt.get("progress_pct", 0),
+                    done=_fmt_bytes(rt.get("done_bytes", 0)),
+                    total=_fmt_bytes(rt.get("total_bytes", 0)),
+                )
             )
         if w.get("last_error"):
-            lines.append(f"<b>Son Hata:</b> <code>{_esc(w['last_error'])}</code>")
+            lines.append(self._t("bot_last_error", err=_esc(w["last_error"])))
 
-        toggle_label = "⏸️ Duraklat" if w.get("enabled") else "▶️ Devam Ettir"
+        toggle_label = self._t("btn_pause") if w.get("enabled") else self._t("btn_resume")
         kb = [
             [
                 {"text": toggle_label, "callback_data": f"wtoggle:{worker_id}"},
-                {"text": "📜 Loglar", "callback_data": f"wlog:{worker_id}"},
+                {"text": self._t("btn_worker_logs"), "callback_data": f"wlog:{worker_id}"},
             ],
             [
-                {"text": "🗑️ Worker Sil", "callback_data": f"wdelask:{worker_id}"},
-                {"text": "🔄 Yenile", "callback_data": f"wview:{worker_id}"},
+                {"text": self._t("btn_delete_worker"), "callback_data": f"wdelask:{worker_id}"},
+                {"text": self._t("btn_refresh"), "callback_data": f"wview:{worker_id}"},
             ],
-            [{"text": "⬅️ Worker Listesi", "callback_data": "workers"}, {"text": "🏠 Ana Menü", "callback_data": "menu"}],
+            [{"text": self._t("btn_workers_list"), "callback_data": "workers"}, {"text": self._t("btn_main_menu"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, "\n".join(lines), kb, message_id=message_id)
 
@@ -601,12 +611,12 @@ class ManagementBot:
             await self._show_workers(chat_id, message_id=message_id)
             return
         kb = [
-            [{"text": "🗑️ Evet, Kalıcı Olarak Sil", "callback_data": f"wdel:{worker_id}"}],
-            [{"text": "⬅️ İptal", "callback_data": f"wview:{worker_id}"}],
+            [{"text": self._t("btn_confirm_delete"), "callback_data": f"wdel:{worker_id}"}],
+            [{"text": self._t("btn_cancel"), "callback_data": f"wview:{worker_id}"}],
         ]
         await self._send_or_edit(
             chat_id,
-            f"⚠️ <b>Worker #{worker_id} ({_esc(w['name'])})</b> durdurulup silinsin mi?",
+            self._t("bot_delete_confirm", wid=worker_id, name=_esc(w["name"])),
             kb,
             message_id=message_id,
         )
@@ -619,9 +629,9 @@ class ManagementBot:
         message_id: int | None = None,
     ) -> None:
         logs = self.daemon.store.list_logs(limit=15, worker_id=worker_id)
-        title = f"📜 <b>Worker #{worker_id} Logları</b>" if worker_id is not None else "📜 <b>Son Sistem Logları</b>"
+        title = self._t("bot_worker_logs_title", wid=worker_id) if worker_id is not None else self._t("bot_sys_logs_title")
         if not logs:
-            text = f"{title}\n\nHenüz log kaydı yok."
+            text = self._t("bot_no_logs", title=title)
         else:
             icons = {"INFO": "🔹", "WARN": "⚠️", "ERROR": "🔴"}
             rows = []
@@ -633,8 +643,12 @@ class ManagementBot:
             text = title + "\n\n" + "\n".join(rows)
 
         refresh_cb = f"wlog:{worker_id}" if worker_id is not None else "logs"
-        back_btn = {"text": "⬅️ Worker", "callback_data": f"wview:{worker_id}"} if worker_id is not None else {"text": "🏠 Ana Menü", "callback_data": "menu"}
-        kb = [[{"text": "🔄 Yenile", "callback_data": refresh_cb}, back_btn]]
+        back_btn = (
+            {"text": self._t("btn_back_worker"), "callback_data": f"wview:{worker_id}"}
+            if worker_id is not None
+            else {"text": self._t("btn_main_menu"), "callback_data": "menu"}
+        )
+        kb = [[{"text": self._t("btn_refresh"), "callback_data": refresh_cb}, back_btn]]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
     # --- Add Worker Interactive Wizard ---
@@ -648,19 +662,19 @@ class ManagementBot:
         if not self.daemon.authorized:
             await self._send_or_edit(
                 chat_id,
-                "⚠️ Telegram kullanıcı oturumu henüz açık değil. Önce sunucuda <code>./startcli.sh</code> ile giriş yapın.",
-                [[{"text": "🏠 Ana Menü", "callback_data": "menu"}]],
+                self._t("bot_session_required_cli"),
+                [[{"text": self._t("btn_main_menu"), "callback_data": "menu"}]],
                 message_id=message_id,
             )
             return
-        await self._send_or_edit(chat_id, "⏳ Telegram hesabındaki kanallar yükleniyor...", message_id=message_id)
+        await self._send_or_edit(chat_id, self._t("bot_loading_channels"), message_id=message_id)
         try:
             channels = await self.daemon.list_channels()
         except Exception as exc:
             await self._send_or_edit(
                 chat_id,
-                f"🔴 Kanallar alınamadı: <code>{_esc(exc)}</code>",
-                [[{"text": "🏠 Ana Menü", "callback_data": "menu"}]],
+                self._t("bot_channels_err", exc=_esc(exc)),
+                [[{"text": self._t("btn_main_menu"), "callback_data": "menu"}]],
                 message_id=message_id,
             )
             return
@@ -699,17 +713,17 @@ class ManagementBot:
         chunk = pool[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
 
         if is_target:
-            header = f"➕ <b>Yeni Worker (2/5) · Hedef Kanal Seçimi</b>\nKaynak: <b>{_esc(source['title'])}</b>"
+            header = self._t("bot_wiz_2", title=_esc(source["title"]))
             prefix = "add:dst:"
         else:
-            header = "➕ <b>Yeni Worker (1/5) · Kaynak Kanal Seçimi</b>"
+            header = self._t("bot_wiz_1")
             prefix = "add:src:"
 
-        sub = f"\n<i>Arama için kanal adı yazabilirsiniz. Filtre: '{_esc(query)}'</i>" if query else "\n<i>Arama yapmak için doğrudan mesaj yazabilirsiniz.</i>"
+        sub = self._t("bot_wiz_filter_active", query=_esc(query)) if query else self._t("bot_wiz_filter_hint")
         if not chunk:
-            text = f"{header}{sub}\n\nEşleşen kanal bulunamadı."
+            text = self._t("bot_wiz_no_match", header=header, sub=sub)
         else:
-            text = f"{header}{sub}\nSayfa {page + 1} / {total_pages} (Toplam {len(pool)} kanal)"
+            text = self._t("bot_wiz_page", header=header, sub=sub, page=page + 1, pages=total_pages, total=len(pool))
 
         kb: list[list[dict[str, str]]] = []
         for ch in chunk:
@@ -721,61 +735,55 @@ class ManagementBot:
 
         nav: list[dict[str, str]] = []
         if page > 0:
-            nav.append({"text": "◀️ Önceki", "callback_data": f"add:page:{page - 1}"})
+            nav.append({"text": self._t("btn_prev"), "callback_data": f"add:page:{page - 1}"})
         if page + 1 < total_pages:
-            nav.append({"text": "Sonraki ▶️", "callback_data": f"add:page:{page + 1}"})
+            nav.append({"text": self._t("btn_next"), "callback_data": f"add:page:{page + 1}"})
         if nav:
             kb.append(nav)
 
         bottom: list[dict[str, str]] = []
         if query:
-            bottom.append({"text": "🧹 Filtreyi Temizle", "callback_data": "add:clearfilter"})
-        bottom.append({"text": "❌ İptal", "callback_data": "menu"})
+            bottom.append({"text": self._t("btn_clear_filter"), "callback_data": "add:clearfilter"})
+        bottom.append({"text": self._t("btn_cancel_x"), "callback_data": "menu"})
         kb.append(bottom)
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
     async def _render_mode_step(self, chat_id: int, *, message_id: int | None = None) -> None:
         src = self._wizard["source"]
         dst = self._wizard["target"]
-        text = (
-            "➕ <b>Yeni Worker (3/5) · Kopyalama Modu</b>\n\n"
-            f"<b>Kaynak:</b> {'🔒 ' if src.get('protected') else ''}{_esc(src['title'])}\n"
-            f"<b>Hedef:</b> {_esc(dst['title'])}\n\n"
-            "Hangi videolar aktarılsın?"
+        text = self._t(
+            "bot_wiz_3",
+            lock="🔒 " if src.get("protected") else "",
+            src=_esc(src["title"]),
+            dst=_esc(dst["title"]),
         )
         kb = [
-            [{"text": "📦 Geçmiş + Yeni Videolar (Önerilen)", "callback_data": "add:mode:both"}],
-            [{"text": "⚡ Sadece Yeni Gelen Videolar", "callback_data": "add:mode:live"}],
-            [{"text": "🗂️ Sadece Geçmiş Videolar", "callback_data": "add:mode:history"}],
-            [{"text": "❌ İptal", "callback_data": "menu"}],
+            [{"text": self._t("btn_mode_both"), "callback_data": "add:mode:both"}],
+            [{"text": self._t("btn_mode_live"), "callback_data": "add:mode:live"}],
+            [{"text": self._t("btn_mode_history"), "callback_data": "add:mode:history"}],
+            [{"text": self._t("btn_cancel_x"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
     async def _render_caption_step(self, chat_id: int, *, message_id: int | None = None) -> None:
-        text = (
-            "➕ <b>Yeni Worker (4/5) · Video Açıklaması (Caption)</b>\n\n"
-            "Orijinal video açıklamaları hedef kanala da eklensin mi?"
-        )
+        text = self._t("bot_wiz_4")
         kb = [
             [
-                {"text": "✅ Evet, Koru", "callback_data": "add:cap:1"},
-                {"text": "🚫 Hayır, Açıklamasız", "callback_data": "add:cap:0"},
+                {"text": self._t("btn_cap_yes"), "callback_data": "add:cap:1"},
+                {"text": self._t("btn_cap_no"), "callback_data": "add:cap:0"},
             ],
-            [{"text": "❌ İptal", "callback_data": "menu"}],
+            [{"text": self._t("btn_cancel_x"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
     async def _render_spoiler_step(self, chat_id: int, *, message_id: int | None = None) -> None:
-        text = (
-            "➕ <b>Yeni Worker (5/5) · Blur / Spoiler Ayarı</b>\n\n"
-            "Blurlu (spoiler) videolardaki bulanıklık hedef kanala aktarılırken kaldırılsın mı?"
-        )
+        text = self._t("bot_wiz_5")
         kb = [
             [
-                {"text": "✨ Evet, Blur Kaldır", "callback_data": "add:sp:1"},
-                {"text": "🌫️ Hayır, Koru", "callback_data": "add:sp:0"},
+                {"text": self._t("btn_sp_yes"), "callback_data": "add:sp:1"},
+                {"text": self._t("btn_sp_no"), "callback_data": "add:sp:0"},
             ],
-            [{"text": "❌ İptal", "callback_data": "menu"}],
+            [{"text": self._t("btn_cancel_x"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
@@ -785,19 +793,20 @@ class ManagementBot:
         mode = self._wizard["mode"]
         keep = self._wizard["keep_caption"]
         strip_sp = bool(self._wizard.get("strip_spoiler", True))
-        method = "Sıfır-disk MTProto RAM akışı (korumalı)" if src.get("protected") else "Anında sunucu-içi / sıfır-disk yedek"
-        text = (
-            "✅ <b>Worker Özeti — Onay</b>\n\n"
-            f"<b>Kaynak:</b> {'🔒 ' if src.get('protected') else ''}{_esc(src['title'])}\n"
-            f"<b>Hedef:</b> {_esc(dst['title'])}\n"
-            f"<b>Mod:</b> {MODE_LABELS[mode]}\n"
-            f"<b>Açıklama:</b> {'Korunacak' if keep else 'Kaldırılacak'}\n"
-            f"<b>Blur / Spoiler:</b> {'Kaldırılacak' if strip_sp else 'Korunacak'}\n"
-            f"<b>Yöntem:</b> {method}"
+        method = self._t("bot_method_protected") if src.get("protected") else self._t("bot_method_open")
+        text = self._t(
+            "bot_wiz_confirm_body",
+            lock="🔒 " if src.get("protected") else "",
+            src=_esc(src["title"]),
+            dst=_esc(dst["title"]),
+            mode=self._mode(mode),
+            cap=self._t("val_will_keep") if keep else self._t("val_will_remove"),
+            sp=self._t("val_will_remove") if strip_sp else self._t("val_will_keep"),
+            method=method,
         )
         kb = [
-            [{"text": "🚀 Oluştur ve Başlat", "callback_data": "add:confirm"}],
-            [{"text": "❌ İptal", "callback_data": "menu"}],
+            [{"text": self._t("btn_create_start"), "callback_data": "add:confirm"}],
+            [{"text": self._t("btn_cancel_x"), "callback_data": "menu"}],
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
@@ -826,11 +835,16 @@ class ManagementBot:
         self._wizard.clear()
         await self._send_or_edit(
             chat_id,
-            f"🎉 <b>Worker #{w['id']} oluşturuldu ve başlatıldı!</b>\n\n"
-            f"{_esc(src['title'])} → {_esc(dst['title'])} ({MODE_LABELS[mode]})",
+            self._t(
+                "bot_worker_created",
+                wid=w["id"],
+                src=_esc(src["title"]),
+                dst=_esc(dst["title"]),
+                mode=self._mode(mode),
+            ),
             [
-                [{"text": f"⚙️ Worker #{w['id']} Detay", "callback_data": f"wview:{w['id']}"}],
-                [{"text": "📋 Worker Listesi", "callback_data": "workers"}, {"text": "🏠 Ana Menü", "callback_data": "menu"}],
+                [{"text": self._t("btn_worker_detail", wid=w["id"]), "callback_data": f"wview:{w['id']}"}],
+                [{"text": self._t("btn_workers_list_menu"), "callback_data": "workers"}, {"text": self._t("btn_main_menu"), "callback_data": "menu"}],
             ],
             message_id=message_id,
         )

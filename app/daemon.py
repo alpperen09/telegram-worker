@@ -21,6 +21,7 @@ from telethon.tl.types import Channel, Chat, InputMessagesFilterVideo, User
 
 from .bot import ManagementBot, verify_bot_token
 from .config import DATA_DIR, SESSION_PATH, SOCK_PATH, StateStore
+from .i18n import SUPPORTED_LANGS, mode_label, t
 from .relay import is_video_message, relay_video_zero_disk, video_filename
 
 logging.basicConfig(
@@ -75,6 +76,13 @@ class WorkerDaemon:
         self._setup_lock = asyncio.Lock()
         self._bot_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+
+    @property
+    def lang(self) -> str:
+        return self.store.get_language()
+
+    def _t(self, key: str, **kwargs: Any) -> str:
+        return t(self.lang, key, **kwargs)
 
     def _log(self, level: str, message: str, worker_id: int | None = None) -> None:
         self.store.add_log(level, message, worker_id)
@@ -136,7 +144,7 @@ class WorkerDaemon:
             self.bot = bot
             if bot.username and bot.username != cfg["username"]:
                 self.store.set_setting("bot_username", bot.username)
-            self._log("INFO", f"Yönetim botu başlatıldı: @{bot.username or '?'}")
+            self._log("INFO", self._t("log_bot_started", username=bot.username or "?"))
 
     async def _stop_bot(self) -> None:
         async with self._bot_lock:
@@ -147,7 +155,7 @@ class WorkerDaemon:
     async def startup(self) -> None:
         creds = self.store.get_credentials()
         if not creds:
-            self._log("INFO", "Daemon hazır. İlk kurulum için CLI bağlantısı bekleniyor.")
+            self._log("INFO", self._t("log_daemon_ready"))
             await self._start_bot_if_configured()
             return
         try:
@@ -155,12 +163,12 @@ class WorkerDaemon:
             if self.client and await self.client.is_user_authorized():
                 await self._on_authorized(notify_startup=True)
             else:
-                self._log("WARN", "Telegram oturumu henüz doğrulanmamış. CLI üzerinden giriş yapın.")
+                self._log("WARN", self._t("log_session_unverified"))
                 await self._start_bot_if_configured()
         except Exception as exc:
-            self._log("ERROR", f"Başlangıç bağlantı hatası: {exc}")
+            self._log("ERROR", self._t("log_startup_err", exc=exc))
             await self._start_bot_if_configured()
-            self._notify_async(f"🔴 <b>tgworker Başlangıç Hatası</b>\n<code>{_esc(exc)}</code>")
+            self._notify_async(self._t("notif_startup_err", exc=_esc(exc)))
 
     async def _connect_client(self, api_id: int, api_hash: str) -> None:
         if self.client:
@@ -192,16 +200,14 @@ class WorkerDaemon:
             self.client.add_event_handler(self._on_new_message, events.NewMessage())
             self._handler_attached = True
         acc = self._account_info() or {}
-        self._log("INFO", f"Telegram oturumu açıldı: {acc.get('name', '')} (@{acc.get('username', '-')})")
+        self._log("INFO", self._t("log_session_opened", name=acc.get("name", ""), username=acc.get("username", "-")))
         await self._sync_workers()
         await self._start_bot_if_configured()
         if notify_startup and self.bot and self.bot.running:
             workers = self.store.list_workers()
             active = sum(1 for w in workers if w["enabled"])
             self._notify_async(
-                f"🚀 <b>tgworker servisi başlatıldı</b>\n"
-                f"Hesap: {_esc(acc.get('name', ''))}\n"
-                f"Aktif worker: <b>{active}</b> / {len(workers)}"
+                self._t("notif_daemon_started", name=_esc(acc.get("name", "")), active=active, total=len(workers))
             )
 
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
@@ -256,7 +262,16 @@ class WorkerDaemon:
         worker = self.store.get_worker(worker_id)
         if not worker:
             return
-        self._log("INFO", f"Worker başlatıldı: {worker['source_title']} → {worker['target_title']} ({worker['mode']})", worker_id)
+        self._log(
+            "INFO",
+            self._t(
+                "log_worker_started",
+                src=worker["source_title"],
+                dst=worker["target_title"],
+                mode=mode_label(self.lang, worker["mode"]),
+            ),
+            worker_id,
+        )
 
         try:
             src_entity = await self.client.get_input_entity(int(worker["source_id"]))
@@ -268,12 +283,11 @@ class WorkerDaemon:
                 dst_entity = await self.client.get_input_entity(int(worker["target_id"]))
             except Exception as exc:
                 rt.phase = "error"
-                self.store.record_failure(worker_id, f"Kanal çözümlenemedi: {exc}")
-                self._log("ERROR", f"Kanal çözümlenemedi: {exc}", worker_id)
+                err_msg = self._t("log_channel_resolve_err", exc=exc)
+                self.store.record_failure(worker_id, err_msg)
+                self._log("ERROR", err_msg, worker_id)
                 self._notify_async(
-                    f"🔴 <b>Worker #{worker_id} Hatası</b>\n"
-                    f"<b>{_esc(worker['name'])}</b>\n"
-                    f"Kanal çözümlenemedi: <code>{_esc(exc)}</code>"
+                    self._t("notif_worker_resolve_err", wid=worker_id, name=_esc(worker["name"]), exc=_esc(exc))
                 )
                 return
 
@@ -303,8 +317,7 @@ class WorkerDaemon:
                     self._log("WARN", text, worker_id)
                     if "FloodWait" in text:
                         self._notify_async(
-                            f"⚠️ <b>Worker #{worker_id} Hız Sınırı</b>\n"
-                            f"{_esc(current['name'])}\n{_esc(text)}",
+                            self._t("notif_flood_wait", wid=worker_id, name=_esc(current["name"]), text=_esc(text)),
                             throttle_key=f"flood:{worker_id}",
                             throttle_sec=90.0,
                         )
@@ -320,15 +333,16 @@ class WorkerDaemon:
                         strip_spoiler=bool(current.get("strip_spoiler", 0)),
                         progress_cb=on_progress,
                         log_cb=on_log,
+                        lang=self.lang,
                     )
                     self.store.mark_copied(worker_id, int(msg.id), update_checkpoint=is_history)
                     if stats.method == "forwarded":
-                        self._log("INFO", f"#{msg.id} ({fname}) anında iletildi ({stats.elapsed_sec:.1f} sn).", worker_id)
+                        self._log("INFO", self._t("log_forwarded", msg_id=msg.id, fname=fname, sec=stats.elapsed_sec), worker_id)
                     else:
                         mb = stats.total_bytes / (1024 * 1024)
                         self._log(
                             "INFO",
-                            f"#{msg.id} ({fname}) sıfır-disk akışla gönderildi · {mb:.1f} MB · {stats.elapsed_sec:.1f} sn · {stats.speed_mbps:.2f} MB/sn",
+                            self._t("log_streamed", msg_id=msg.id, fname=fname, mb=mb, sec=stats.elapsed_sec, speed=stats.speed_mbps),
                             worker_id,
                         )
                     await asyncio.sleep(1.5)
@@ -336,12 +350,16 @@ class WorkerDaemon:
                     raise
                 except Exception as exc:
                     self.store.record_failure(worker_id, str(exc))
-                    self._log("ERROR", f"#{msg.id} ({fname}) aktarılamadı: {exc}", worker_id)
+                    self._log("ERROR", self._t("log_transfer_failed", msg_id=msg.id, fname=fname, exc=exc), worker_id)
                     self._notify_async(
-                        f"🔴 <b>Video Aktarım Hatası (W#{worker_id})</b>\n"
-                        f"<b>Worker:</b> {_esc(current['name'])}\n"
-                        f"<b>Video:</b> #{msg.id} ({_esc(fname)})\n"
-                        f"<b>Hata:</b> <code>{_esc(exc)}</code>",
+                        self._t(
+                            "notif_transfer_err",
+                            wid=worker_id,
+                            name=_esc(current["name"]),
+                            msg_id=msg.id,
+                            fname=_esc(fname),
+                            exc=_esc(exc),
+                        ),
                         throttle_key=f"err:{worker_id}",
                         throttle_sec=30.0,
                     )
@@ -356,7 +374,7 @@ class WorkerDaemon:
             if worker and worker["mode"] in ("history", "both") and not worker["history_done"]:
                 rt.phase = "history"
                 min_id = int(worker["last_msg_id"])
-                self._log("INFO", f"Geçmiş videolar taranıyor (min_id={min_id})...", worker_id)
+                self._log("INFO", self._t("log_scanning_history", min_id=min_id), worker_id)
                 async for msg in self.client.iter_messages(
                     src_entity,
                     filter=InputMessagesFilterVideo,
@@ -369,12 +387,16 @@ class WorkerDaemon:
                     rt.phase = "history"
                 self.store.mark_history_done(worker_id)
                 updated = self.store.get_worker(worker_id) or worker
-                self._log("INFO", "Geçmiş video taraması tamamlandı.", worker_id)
+                self._log("INFO", self._t("log_history_done"), worker_id)
                 self._notify_async(
-                    f"✅ <b>Geçmiş Tarama Tamamlandı (W#{worker_id})</b>\n"
-                    f"<b>{_esc(updated['name'])}</b>\n"
-                    f"Aktarılan: <b>{updated.get('copied_count', 0)}</b> · Hata: <b>{updated.get('failed_count', 0)}</b>"
-                    + ("\n🟢 Canlı dinleme devam ediyor." if updated["mode"] == "both" else "")
+                    self._t(
+                        "notif_history_done",
+                        wid=worker_id,
+                        name=_esc(updated["name"]),
+                        copied=updated.get("copied_count", 0),
+                        failed=updated.get("failed_count", 0),
+                    )
+                    + (self._t("notif_history_done_live") if updated["mode"] == "both" else "")
                 )
 
             worker = self.store.get_worker(worker_id)
@@ -383,7 +405,7 @@ class WorkerDaemon:
                 return
 
             rt.phase = "live"
-            self._log("INFO", "Canlı dinleme aktif — yeni videolar bekleniyor.", worker_id)
+            self._log("INFO", self._t("log_live_listening"), worker_id)
             while True:
                 msg = await rt.live_queue.get()
                 try:
@@ -393,17 +415,15 @@ class WorkerDaemon:
                     rt.phase = "live"
         except asyncio.CancelledError:
             rt.phase = "paused"
-            self._log("INFO", "Worker durduruldu.", worker_id)
+            self._log("INFO", self._t("log_worker_stopped"), worker_id)
             raise
         except Exception as exc:
             rt.phase = "error"
             self.store.record_failure(worker_id, str(exc))
-            self._log("ERROR", f"Worker beklenmeyen hata: {exc}", worker_id)
+            self._log("ERROR", self._t("log_worker_unexpected_err", exc=exc), worker_id)
             latest = self.store.get_worker(worker_id) or worker
             self._notify_async(
-                f"🔴 <b>Worker #{worker_id} Durdu (Beklenmeyen Hata)</b>\n"
-                f"<b>{_esc(latest['name'])}</b>\n"
-                f"<code>{_esc(exc)}</code>"
+                self._t("notif_worker_crashed", wid=worker_id, name=_esc(latest["name"]), exc=_esc(exc))
             )
 
     # --- Shared Domain Helpers (used by both HTTP API and ManagementBot) ---
@@ -416,6 +436,7 @@ class WorkerDaemon:
             if rt.phase == "copying"
         ]
         return {
+            "lang": self.lang,
             "configured": creds is not None,
             "authorized": self.authorized,
             "api_id": creds["api_id"] if creds else None,
@@ -445,11 +466,11 @@ class WorkerDaemon:
 
     async def list_channels(self) -> list[dict[str, Any]]:
         if not self.authorized or not self.client or not self.me:
-            raise RuntimeError("Telegram oturumu açık değil.")
+            raise RuntimeError(self._t("err_not_authorized"))
         items: list[dict[str, Any]] = [
             {
                 "id": int(self.me.id),
-                "title": "Kayıtlı Mesajlar (Saved Messages)",
+                "title": self._t("saved_messages_title"),
                 "username": self.me.username or "",
                 "kind": "saved",
                 "protected": False,
@@ -560,19 +581,30 @@ class WorkerDaemon:
             return None
         updated = self.store.rename_worker(worker_id, clean)
         if updated and updated["name"] != existing["name"]:
-            self._log("INFO", f"Worker adı değiştirildi: '{existing['name']}' → '{updated['name']}'", worker_id)
+            self._log("INFO", self._t("log_worker_renamed", old=existing["name"], new=updated["name"]), worker_id)
         return updated
 
     async def delete_worker_by_id(self, worker_id: int) -> bool:
         await self._stop_worker(worker_id)
         deleted = self.store.delete_worker(worker_id)
         if deleted:
-            self._log("WARN", "Worker silindi.", worker_id)
+            self._log("WARN", self._t("log_worker_deleted"), worker_id)
         return deleted
 
     # --- HTTP over Unix Socket Control API ---
     async def handle_status(self, _request: web.Request) -> web.Response:
         return web.json_response(self.build_status_payload())
+
+    async def handle_set_language(self, request: web.Request) -> web.Response:
+        body = await request.json()
+        raw = str(body.get("lang", "")).strip().lower()
+        if raw not in SUPPORTED_LANGS:
+            return web.json_response({"ok": False, "error": self._t("err_invalid_lang")}, status=400)
+        lang = self.store.set_language(raw)
+        if self.bot and self.bot.running:
+            await self.bot.refresh_commands()
+        self._log("INFO", self._t("log_lang_changed", lang_name=self._t("lang_name")))
+        return web.json_response({"ok": True, "lang": lang})
 
     async def handle_setup_start(self, request: web.Request) -> web.Response:
         async with self._setup_lock:
@@ -582,9 +614,9 @@ class WorkerDaemon:
                 api_hash = str(body.get("api_hash", "")).strip()
                 phone = str(body.get("phone", "")).strip()
                 if api_id <= 0 or len(api_hash) < 16 or not phone:
-                    return web.json_response({"ok": False, "error": "Geçersiz API ID, API Hash veya telefon numarası."}, status=400)
+                    return web.json_response({"ok": False, "error": self._t("err_invalid_creds")}, status=400)
             except ValueError:
-                return web.json_response({"ok": False, "error": "API ID sayısal olmalıdır."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_api_id_numeric")}, status=400)
 
             await self._stop_all_workers()
             self.authorized = False
@@ -604,14 +636,14 @@ class WorkerDaemon:
                 self._pending_hash = sent.phone_code_hash
                 return web.json_response({"ok": True, "already_authorized": False})
             except PhoneNumberInvalidError:
-                return web.json_response({"ok": False, "error": "Telefon numarası geçersiz (+90... formatında girin)."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_invalid_phone")}, status=400)
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
     async def handle_setup_verify(self, request: web.Request) -> web.Response:
         async with self._setup_lock:
             if not self.client:
-                return web.json_response({"ok": False, "error": "Önce giriş başlatılmalıdır."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_login_first")}, status=400)
             body = await request.json()
             code = str(body.get("code", "")).strip()
             password = str(body.get("password", ""))
@@ -620,7 +652,7 @@ class WorkerDaemon:
                     await self.client.sign_in(password=password)
                 else:
                     if not code:
-                        return web.json_response({"ok": False, "error": "Doğrulama kodu boş olamaz."}, status=400)
+                        return web.json_response({"ok": False, "error": self._t("err_empty_code")}, status=400)
                     await self.client.sign_in(
                         phone=self._pending_phone,
                         code=code,
@@ -632,11 +664,11 @@ class WorkerDaemon:
             except SessionPasswordNeededError:
                 return web.json_response({"ok": False, "need_password": True})
             except PhoneCodeInvalidError:
-                return web.json_response({"ok": False, "error": "Doğrulama kodu hatalı."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_invalid_code")}, status=400)
             except PhoneCodeExpiredError:
-                return web.json_response({"ok": False, "error": "Doğrulama kodunun süresi doldu. Yeniden deneyin."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_expired_code")}, status=400)
             except PasswordHashInvalidError:
-                return web.json_response({"ok": False, "error": "2FA şifresi hatalı."}, status=400)
+                return web.json_response({"ok": False, "error": self._t("err_invalid_2fa")}, status=400)
             except Exception as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
@@ -661,7 +693,7 @@ class WorkerDaemon:
                         p.unlink()
                     except OSError:
                         pass
-            self._log("WARN", "Telegram oturum ve API ayarları sıfırlandı.")
+            self._log("WARN", self._t("log_session_reset"))
             return web.json_response({"ok": True})
 
     async def handle_bot_status(self, _request: web.Request) -> web.Response:
@@ -672,11 +704,11 @@ class WorkerDaemon:
         current = self.store.get_bot_config()
         token = str(body.get("token", "")).strip() or current["token"]
         if not token:
-            return web.json_response({"ok": False, "error": "Bot Token gerekli."}, status=400)
+            return web.json_response({"ok": False, "error": self._t("err_bot_token_required")}, status=400)
 
-        verified = await verify_bot_token(token)
+        verified = await verify_bot_token(token, lang=self.lang)
         if not verified.get("ok"):
-            return web.json_response({"ok": False, "error": verified.get("error", "Bot doğrulanamadı.")}, status=400)
+            return web.json_response({"ok": False, "error": verified.get("error", self._t("err_bot_verify_failed"))}, status=400)
 
         notify_chat = str(body["notify_chat_id"]).strip() if "notify_chat_id" in body else current["notify_chat_id"]
         admin_id = int(self.me.id) if self.me else current["admin_id"]
@@ -684,7 +716,7 @@ class WorkerDaemon:
             admin_id = int(body["admin_id"])
         if not admin_id:
             return web.json_response(
-                {"ok": False, "error": "Yetkili Telegram kullanıcı ID'si bulunamadı. Önce Telegram hesabınıza giriş yapın."},
+                {"ok": False, "error": self._t("err_admin_id_missing")},
                 status=400,
             )
 
@@ -699,23 +731,19 @@ class WorkerDaemon:
 
     async def handle_bot_test(self, _request: web.Request) -> web.Response:
         if not self.bot or not self.bot.running:
-            return web.json_response({"ok": False, "error": "Yönetim botu aktif değil."}, status=400)
-        res = await self.bot.send_notification(
-            "✅ <b>tgworker Yönetim Botu Testi</b>\n\n"
-            "Bağlantı başarılı! Hata ve aktarım bildirimleri buraya gönderilecektir.\n"
-            "Yönetim paneli için /start yazabilirsiniz."
-        )
+            return web.json_response({"ok": False, "error": self._t("err_bot_not_active")}, status=400)
+        res = await self.bot.send_notification(self._t("notif_bot_test"))
         if not res.get("ok"):
-            err = res.get("error", "Bildirim gönderilemedi.")
+            err = res.get("error", self._t("err_notify_failed"))
             if "chat not found" in err.lower() or "bot can't initiate" in err.lower():
-                err += f" (Önce Telegram'da @{self.bot.username} botuna gidip /start tuşuna basın veya botu bildirim kanalına yönetici ekleyin.)"
+                err += self._t("err_notify_start_hint", username=self.bot.username)
             return web.json_response({"ok": False, "error": err}, status=400)
         return web.json_response({"ok": True})
 
     async def handle_bot_disable(self, _request: web.Request) -> web.Response:
         await self._stop_bot()
         self.store.clear_bot_config()
-        self._log("INFO", "Yönetim botu kapatıldı ve ayarları temizlendi.")
+        self._log("INFO", self._t("log_bot_disabled"))
         return web.json_response({"ok": True, "bot": self._bot_status_payload()})
 
     async def handle_channels(self, _request: web.Request) -> web.Response:
@@ -730,15 +758,15 @@ class WorkerDaemon:
 
     async def handle_create_worker(self, request: web.Request) -> web.Response:
         if not self.authorized or not self.client:
-            return web.json_response({"ok": False, "error": "Telegram oturumu açık değil."}, status=401)
+            return web.json_response({"ok": False, "error": self._t("err_not_authorized")}, status=401)
         body = await request.json()
         try:
             source_id = int(body["source_id"])
             target_id = int(body["target_id"])
         except (KeyError, ValueError, TypeError):
-            return web.json_response({"ok": False, "error": "Kaynak ve hedef kanal ID gerekli."}, status=400)
+            return web.json_response({"ok": False, "error": self._t("err_channel_ids_required")}, status=400)
         if source_id == target_id:
-            return web.json_response({"ok": False, "error": "Kaynak ve hedef kanal aynı olamaz."}, status=400)
+            return web.json_response({"ok": False, "error": self._t("err_same_channel")}, status=400)
 
         worker = self.create_and_start_worker(
             name=str(body.get("name", "")),
@@ -759,7 +787,7 @@ class WorkerDaemon:
         wid = int(request.match_info["id"])
         updated = await self.toggle_worker_by_id(wid)
         if not updated:
-            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+            return web.json_response({"ok": False, "error": self._t("err_worker_not_found")}, status=404)
         return web.json_response({"ok": True, "worker": updated})
 
     async def handle_rename_worker(self, request: web.Request) -> web.Response:
@@ -767,9 +795,9 @@ class WorkerDaemon:
         body = await request.json()
         new_name = str(body.get("name", "")).strip()
         if not new_name:
-            return web.json_response({"ok": False, "error": "Yeni worker adı boş olamaz."}, status=400)
+            return web.json_response({"ok": False, "error": self._t("err_empty_worker_name")}, status=400)
         if not self.store.get_worker(wid):
-            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+            return web.json_response({"ok": False, "error": self._t("err_worker_not_found")}, status=404)
         updated = self.rename_worker_by_id(wid, new_name)
         return web.json_response({"ok": True, "worker": updated})
 
@@ -777,7 +805,7 @@ class WorkerDaemon:
         wid = int(request.match_info["id"])
         deleted = await self.delete_worker_by_id(wid)
         if not deleted:
-            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+            return web.json_response({"ok": False, "error": self._t("err_worker_not_found")}, status=404)
         return web.json_response({"ok": True})
 
     async def handle_logs(self, request: web.Request) -> web.Response:
@@ -791,6 +819,7 @@ class WorkerDaemon:
         app.add_routes(
             [
                 web.get("/status", self.handle_status),
+                web.post("/settings/language", self.handle_set_language),
                 web.post("/setup/start", self.handle_setup_start),
                 web.post("/setup/verify", self.handle_setup_verify),
                 web.post("/setup/reset", self.handle_setup_reset),
@@ -828,12 +857,12 @@ class WorkerDaemon:
                 pass
 
         await self.startup()
-        log.info("tgworker daemon aktif (%s)", SOCK_PATH)
+        log.info("tgworker daemon active (%s)", SOCK_PATH)
 
         try:
             await self._stop_event.wait()
         finally:
-            log.info("tgworker daemon kapatılıyor...")
+            log.info("tgworker daemon shutting down...")
             await self._stop_bot()
             await self._stop_all_workers()
             if self.client:

@@ -30,6 +30,8 @@ from telethon.tl.types import (
     PhotoSizeProgressive,
 )
 
+from .i18n import t
+
 PART_SIZE = 512 * 1024  # 512 KiB — Telegram's max/exact MTProto upload & Telethon direct download chunk size
 BIG_FILE_THRESHOLD = 10 * 1024 * 1024  # 10 MiB
 
@@ -85,6 +87,8 @@ async def _invoke_with_flood(
     client: TelegramClient,
     request: Any,
     log_cb: Callable[[str], None] | None = None,
+    *,
+    lang: str = "tr",
 ) -> Any:
     for attempt in range(4):
         try:
@@ -92,7 +96,7 @@ async def _invoke_with_flood(
         except FloodWaitError as exc:
             wait = min(int(exc.seconds) + 1, 120)
             if log_cb:
-                log_cb(f"Telegram hız sınırı (FloodWait): {wait} sn bekleniyor...")
+                log_cb(t(lang, "flood_wait", wait=wait))
             await asyncio.sleep(wait)
         except (TimeoutError, ConnectionError, OSError):
             if attempt >= 3:
@@ -105,6 +109,8 @@ async def _upload_thumb_in_ram(
     client: TelegramClient,
     msg: Message,
     log_cb: Callable[[str], None] | None = None,
+    *,
+    lang: str = "tr",
 ) -> InputFile | None:
     """Copy original video thumbnail (~15 KiB) purely in RAM with 0 disk writes."""
     doc = getattr(msg, "document", None)
@@ -124,6 +130,7 @@ async def _upload_thumb_in_ram(
             client,
             SaveFilePartRequest(file_id=thumb_id, file_part=0, bytes=bytes(raw)),
             log_cb,
+            lang=lang,
         )
         return InputFile(id=thumb_id, parts=1, name="thumb.jpg", md5_checksum="")
     except Exception:
@@ -141,6 +148,7 @@ async def relay_video_zero_disk(
     strip_spoiler: bool = False,
     progress_cb: Callable[[int, int], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
+    lang: str = "tr",
 ) -> RelayStats:
     """
     Copy a Telegram video directly to target channel with ZERO disk writes.
@@ -179,6 +187,7 @@ async def relay_video_zero_disk(
                             random_id=_random_long(),
                         ),
                         log_cb,
+                        lang=lang,
                     )
                     if progress_cb and size > 0:
                         progress_cb(size, size)
@@ -210,6 +219,7 @@ async def relay_video_zero_disk(
                         drop_media_captions=not keep_caption,
                     ),
                     log_cb,
+                    lang=lang,
                 )
                 if progress_cb and size > 0:
                     progress_cb(size, size)
@@ -231,6 +241,7 @@ async def relay_video_zero_disk(
                 strip_spoiler=strip_spoiler,
                 progress_cb=progress_cb,
                 log_cb=log_cb,
+                lang=lang,
             )
             return RelayStats("streamed", total, max(0.001, time.monotonic() - started))
         except FileReferenceExpiredError:
@@ -253,11 +264,12 @@ async def _stream_chunks_pipelined(
     strip_spoiler: bool,
     progress_cb: Callable[[int, int], None] | None,
     log_cb: Callable[[str], None] | None,
+    lang: str = "tr",
 ) -> int:
     doc = msg.document
     total_size = int(getattr(doc, "size", 0) or 0)
     if total_size <= 0:
-        raise ValueError("Boş video dosyası")
+        raise ValueError(t(lang, "empty_video"))
 
     mime_type = getattr(doc, "mime_type", None) or "video/mp4"
     fname = video_filename(msg)
@@ -269,7 +281,7 @@ async def _stream_chunks_pipelined(
     ul_workers = min(UPLOAD_WORKERS, total_parts)
 
     # Copy original thumbnail (~15 KiB) concurrently in RAM while video parts stream.
-    thumb_task = asyncio.create_task(_upload_thumb_in_ram(client, msg, log_cb))
+    thumb_task = asyncio.create_task(_upload_thumb_in_ram(client, msg, log_cb, lang=lang))
 
     queue: asyncio.Queue[tuple[int, bytes] | None] = asyncio.Queue(maxsize=PIPELINE_QUEUE_SIZE)
     uploaded_bytes = 0
@@ -305,7 +317,7 @@ async def _stream_chunks_pipelined(
                 data = bytes(raw_chunk)
                 expected_len = min(PART_SIZE, total_size - part_idx * PART_SIZE)
                 if len(data) != expected_len:
-                    raise RuntimeError(f"Parça boyutu uyuşmadı (part={part_idx}, beklenen={expected_len}, gelen={len(data)})")
+                    raise RuntimeError(t(lang, "chunk_size_mismatch", part=part_idx, expected=expected_len, got=len(data)))
                 await queue.put((part_idx, data))
                 step += 1
         finally:
@@ -315,7 +327,7 @@ async def _stream_chunks_pipelined(
                 except Exception:
                     pass
         if first_error is None and step != expected_count:
-            raise RuntimeError(f"Eksik indirme akışı (worker={worker_idx}, {step}/{expected_count})")
+            raise RuntimeError(t(lang, "incomplete_stream", worker=worker_idx, step=step, expected=expected_count))
 
     async def upload_worker() -> None:
         nonlocal uploaded_bytes, uploaded_parts, last_report
@@ -338,7 +350,7 @@ async def _stream_chunks_pipelined(
                         file_part=part_idx,
                         bytes=part_data,
                     )
-                await _invoke_with_flood(client, req, log_cb)
+                await _invoke_with_flood(client, req, log_cb, lang=lang)
                 part_len = len(part_data)
                 del part_data  # Release 512 KiB RAM buffer immediately.
                 uploaded_bytes += part_len
@@ -384,7 +396,7 @@ async def _stream_chunks_pipelined(
 
     if uploaded_parts != total_parts:
         thumb_task.cancel()
-        raise RuntimeError(f"Aktarım eksik kaldı ({uploaded_parts}/{total_parts} parça)")
+        raise RuntimeError(t(lang, "incomplete_transfer", done=uploaded_parts, total=total_parts))
 
     uploaded_thumb = await thumb_task
 
@@ -433,5 +445,6 @@ async def _stream_chunks_pipelined(
             random_id=_random_long(),
         ),
         log_cb,
+        lang=lang,
     )
     return total_size

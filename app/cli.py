@@ -23,35 +23,36 @@ except ImportError:  # Windows non-POSIX fallback
     termios = None  # type: ignore[assignment]
     tty = None  # type: ignore[assignment]
 
-from .config import SOCK_PATH
+from .config import DB_PATH, SOCK_PATH, StateStore
+from .i18n import DEFAULT_LANG, cli_phase_badge, kind_label, mode_label, normalize_lang, t
 
 LIVE_REFRESH_SEC = 2.0
 
 console = Console()
+_current_lang: str = DEFAULT_LANG
 
-MODE_LABELS = {
-    "both": "Geçmiş + Yeni",
-    "live": "Sadece Yeni",
-    "history": "Sadece Geçmiş",
-}
 
-PHASE_BADGES = {
-    "starting": "[yellow]● Başlıyor[/yellow]",
-    "history": "[cyan]● Geçmiş taranıyor[/cyan]",
-    "live": "[green]● Canlı dinliyor[/green]",
-    "copying": "[bold magenta]⬆ Aktarılıyor[/bold magenta]",
-    "completed": "[blue]✓ Tamamlandı[/blue]",
-    "paused": "[dim]⏸ Duraklatıldı[/dim]",
-    "idle": "[dim]○ Bekliyor[/dim]",
-    "error": "[bold red]✖ Hata[/bold red]",
-}
+def _set_lang(value: str | None) -> str:
+    global _current_lang
+    _current_lang = normalize_lang(value)
+    return _current_lang
 
-KIND_LABELS = {
-    "channel": "[cyan]Kanal[/cyan]",
-    "supergroup": "[blue]Süper Grup[/blue]",
-    "group": "[blue]Grup[/blue]",
-    "saved": "[green]Kayıtlı[/green]",
-}
+
+def _read_saved_lang() -> str:
+    if not DB_PATH.exists():
+        return DEFAULT_LANG
+    store: StateStore | None = None
+    try:
+        store = StateStore()
+        return _set_lang(store.get_language())
+    except Exception:
+        return DEFAULT_LANG
+    finally:
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
 
 
 def format_bytes(size: int) -> str:
@@ -85,45 +86,54 @@ class DaemonAPI:
             return data
 
 
-def pause_enter(msg: str = "Devam etmek için Enter'a basın") -> None:
-    Prompt.ask(f"[dim]{msg}[/dim]", default="", show_default=False)
+def pause_enter(lang: str | None = None, msg: str | None = None) -> None:
+    text = msg or t(lang or _current_lang, "cli_press_enter")
+    Prompt.ask(f"[dim]{text}[/dim]", default="", show_default=False)
 
 
-def build_header_panel(status: dict[str, Any]) -> Panel:
+def build_header_panel(status: dict[str, Any], lang: str | None = None) -> Panel:
+    code = normalize_lang(lang or status.get("lang") or _current_lang)
     acc = status.get("account")
     if status.get("authorized") and acc:
         uname = f"@{acc['username']}" if acc.get("username") else acc.get("phone", "")
-        account_line = f"[bold green]● Bağlı[/bold green]  [white]{acc['name']}[/white] [dim]({uname})[/dim]"
+        account_line = t(code, "cli_connected", name=acc["name"], uname=uname)
     else:
-        account_line = "[bold yellow]○ Oturum açılmadı[/bold yellow]  [dim]İlk kurulum gerekiyor[/dim]"
+        account_line = t(code, "cli_not_logged_in")
 
     bot = status.get("bot") or {}
     if bot.get("running"):
-        bot_badge = f"[bold green]● Aktif[/bold green] [dim](@{bot.get('username') or 'bot'})[/dim]"
+        bot_badge = t(code, "cli_bot_active", uname=bot.get("username") or "bot")
     elif bot.get("enabled"):
-        bot_badge = "[yellow]● Başlatılıyor[/yellow]"
+        bot_badge = t(code, "cli_bot_starting")
     else:
-        bot_badge = "[dim]○ Kapalı (opsiyonel)[/dim]"
+        bot_badge = t(code, "cli_bot_off")
 
-    worker_line = (
-        f"[cyan]Arka Plan Servisi:[/cyan] [bold green]Çalışıyor[/bold green]   "
-        f"[cyan]Worker:[/cyan] [bold white]{status.get('enabled_count', 0)}[/bold white]"
-        f"[dim] / {status.get('worker_count', 0)} aktif[/dim]   "
-        f"[cyan]Bot:[/cyan] {bot_badge}"
+    worker_line = t(
+        code,
+        "cli_worker_line",
+        enabled=status.get("enabled_count", 0),
+        total=status.get("worker_count", 0),
+        bot=bot_badge,
     )
 
     body_lines = [
-        "[bold cyan]TGWORKER[/bold cyan]  [dim]Telegram Sıfır-Disk Kanal Video Aktarım Aracı[/dim]",
+        f"[bold cyan]TGWORKER[/bold cyan]  [dim]{t(code, 'cli_subtitle')}[/dim]",
         account_line,
         worker_line,
     ]
 
     transfers = status.get("active_transfers") or []
-    for t in transfers:
+    for tr in transfers:
         body_lines.append(
-            f"[bold magenta]⬆ Aktif Aktarım:[/bold magenta] [white]W#{t['worker_id']}[/white] · "
-            f"{t.get('current_file', '')} · [bold]{t.get('progress_pct', 0)}%[/bold] "
-            f"[dim]({format_bytes(t.get('done_bytes', 0))} / {format_bytes(t.get('total_bytes', 0))})[/dim]"
+            t(
+                code,
+                "cli_active_transfer",
+                wid=tr["worker_id"],
+                fname=tr.get("current_file", ""),
+                pct=tr.get("progress_pct", 0),
+                done=format_bytes(tr.get("done_bytes", 0)),
+                total=format_bytes(tr.get("total_bytes", 0)),
+            )
         )
 
     return Panel(
@@ -134,43 +144,46 @@ def build_header_panel(status: dict[str, Any]) -> Panel:
     )
 
 
-def render_header(status: dict[str, Any]) -> None:
+def render_header(status: dict[str, Any], lang: str | None = None) -> None:
     console.clear()
-    console.print(build_header_panel(status))
+    console.print(build_header_panel(status, lang=lang))
 
 
-def build_main_menu_panel() -> Panel:
+def build_main_menu_panel(lang: str) -> Panel:
     menu = Text()
     menu.append("  [1] ", style="bold yellow")
-    menu.append("Yeni worker ekle\n", style="bold white")
+    menu.append(t(lang, "cli_menu_1") + "\n", style="bold white")
     menu.append("  [2] ", style="bold yellow")
-    menu.append("Workerları görüntüle & yönet\n", style="bold white")
+    menu.append(t(lang, "cli_menu_2") + "\n", style="bold white")
     menu.append("  [3] ", style="bold yellow")
-    menu.append("Worker sil\n", style="bold white")
+    menu.append(t(lang, "cli_menu_3") + "\n", style="bold white")
     menu.append("  [4] ", style="bold yellow")
-    menu.append("Logları görüntüle\n", style="bold white")
+    menu.append(t(lang, "cli_menu_4") + "\n", style="bold white")
     menu.append("  [5] ", style="bold yellow")
-    menu.append("Telegram hesap / API ayarları\n", style="bold white")
+    menu.append(t(lang, "cli_menu_5") + "\n", style="bold white")
     menu.append("  [6] ", style="bold yellow")
-    menu.append("Telegram yönetim botu ayarları\n", style="bold white")
+    menu.append(t(lang, "cli_menu_6") + "\n", style="bold white")
+    menu.append("  [7] ", style="bold cyan")
+    menu.append(t(lang, "cli_menu_7") + "\n", style="cyan")
     menu.append("  [0] ", style="bold green")
-    menu.append("Güvenli çıkış (arka planda çalışmaya devam et)", style="green")
-    return Panel(menu, title="Ana Menü", border_style="cyan", box=box.ROUNDED, padding=(1, 1))
+    menu.append(t(lang, "cli_menu_0"), style="green")
+    return Panel(menu, title=t(lang, "cli_menu_title"), border_style="cyan", box=box.ROUNDED, padding=(1, 1))
 
 
 def _status_snapshot(status: dict[str, Any]) -> Any:
     bot = status.get("bot") or {}
     transfers = tuple(
         (
-            t.get("worker_id"),
-            t.get("current_file"),
-            t.get("progress_pct"),
-            t.get("done_bytes"),
-            t.get("total_bytes"),
+            tr.get("worker_id"),
+            tr.get("current_file"),
+            tr.get("progress_pct"),
+            tr.get("done_bytes"),
+            tr.get("total_bytes"),
         )
-        for t in (status.get("active_transfers") or [])
+        for tr in (status.get("active_transfers") or [])
     )
     return (
+        status.get("lang"),
         bool(status.get("authorized")),
         status.get("enabled_count"),
         status.get("worker_count"),
@@ -206,6 +219,7 @@ async def live_prompt(
     default: str = "",
     show_default: bool = True,
     interval: float = LIVE_REFRESH_SEC,
+    lang: str = DEFAULT_LANG,
 ) -> tuple[str, Any]:
     """
     Display a live Rich screen that refreshes every `interval` seconds while transfers
@@ -299,7 +313,7 @@ async def live_prompt(
                     if b in (10, 13):  # Enter
                         candidate = buf.strip() or default
                         if choices is not None and candidate not in choices:
-                            err_msg = f"Lütfen şu seçeneklerden birini girin: {', '.join(choices)}"
+                            err_msg = t(lang, "cli_invalid_choice", choices=", ".join(choices))
                             buf = ""
                         else:
                             submitted = candidate
@@ -343,14 +357,26 @@ async def live_prompt(
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
 
 
-async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
+async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any], lang: str) -> bool:
+    if not status.get("configured"):
+        default_pick = "1" if lang == "tr" else "2"
+        picked = Prompt.ask(
+            "[cyan]Dil / Language[/cyan] ([bold]1[/bold] Türkçe / [bold]2[/bold] English)",
+            choices=["1", "2"],
+            default=default_pick,
+        )
+        chosen_lang = "tr" if picked == "1" else "en"
+        if chosen_lang != lang:
+            res_lang = await api.request("POST", "/settings/language", {"lang": chosen_lang})
+            if res_lang.get("ok"):
+                lang = _set_lang(res_lang.get("lang", chosen_lang))
+                status = await api.request("GET", "/status")
+                render_header(status, lang=lang)
+
     console.print(
         Panel(
-            "[bold]İlk Kurulum — Telegram API Bilgileri[/bold]\n\n"
-            "1. [cyan]https://my.telegram.org[/cyan] adresinden telefon numaranızla giriş yapın.\n"
-            "2. [bold]API development tools[/bold] bölümünden [green]api_id[/green] ve [green]api_hash[/green] alın.\n"
-            "3. Bilgiler yalnızca sunucunuzdaki [dim]data/state.db[/dim] ve [dim]data/session.session[/dim] içinde saklanır.",
-            title="Kurulum",
+            t(lang, "cli_setup_panel"),
+            title=t(lang, "cli_setup_title"),
             border_style="yellow",
             box=box.ROUNDED,
         )
@@ -360,195 +386,192 @@ async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
     default_phone = status.get("phone") or ""
 
     while True:
-        api_id = Prompt.ask("[cyan]Telegram API ID[/cyan]", default=default_api_id or None).strip()
+        api_id = Prompt.ask(t(lang, "cli_api_id_prompt"), default=default_api_id or None).strip()
         if not api_id.isdigit() or int(api_id) <= 0:
-            console.print("[red]API ID pozitif bir sayı olmalıdır.[/red]")
+            console.print(t(lang, "cli_api_id_err"))
             continue
 
-        api_hash = Prompt.ask("[cyan]Telegram API Hash[/cyan]").strip()
+        api_hash = Prompt.ask(t(lang, "cli_api_hash_prompt")).strip()
         if len(api_hash) < 16:
-            console.print("[red]API Hash geçersiz görünüyor (en az 16 karakter).[/red]")
+            console.print(t(lang, "cli_api_hash_err"))
             continue
 
-        phone = Prompt.ask("[cyan]Telefon Numarası (örn. +905551112233)[/cyan]", default=default_phone or None).strip()
+        phone = Prompt.ask(t(lang, "cli_phone_prompt"), default=default_phone or None).strip()
         if not phone:
-            console.print("[red]Telefon numarası boş olamaz.[/red]")
+            console.print(t(lang, "cli_phone_err"))
             continue
 
-        with console.status("[cyan]Telegram'a bağlanılıyor ve doğrulama kodu isteniyor...[/cyan]"):
+        with console.status(t(lang, "cli_connecting")):
             res = await api.request("POST", "/setup/start", {"api_id": api_id, "api_hash": api_hash, "phone": phone})
 
         if not res.get("ok"):
-            console.print(f"[bold red]Hata:[/bold red] {res.get('error', 'Bağlantı başarısız.')}")
-            if not Confirm.ask("Tekrar denemek ister misiniz?", default=True):
+            console.print(f"{t(lang, 'cli_err_bold')} {res.get('error', t(lang, 'cli_conn_failed'))}")
+            if not Confirm.ask(t(lang, "cli_retry_ask"), default=True):
                 return False
             continue
 
         if res.get("already_authorized"):
-            console.print("[bold green]✓ Mevcut Telegram oturumu doğrulandı![/bold green]")
+            console.print(t(lang, "cli_already_auth"))
             await asyncio.sleep(0.8)
-            await maybe_setup_bot_onboarding(api)
+            await maybe_setup_bot_onboarding(api, lang)
             return True
 
-        console.print("[green]✓ Doğrulama kodu Telegram uygulamanıza gönderildi.[/green]")
+        console.print(t(lang, "cli_code_sent"))
         for _ in range(3):
-            code = Prompt.ask("[cyan]Telegram doğrulama kodu[/cyan]").strip()
-            with console.status("[cyan]Kod doğrulanıyor...[/cyan]"):
+            code = Prompt.ask(t(lang, "cli_code_prompt")).strip()
+            with console.status(t(lang, "cli_verifying_code")):
                 ver = await api.request("POST", "/setup/verify", {"code": code})
             if ver.get("ok"):
-                console.print("[bold green]✓ Telegram hesabına başarıyla giriş yapıldı![/bold green]")
+                console.print(t(lang, "cli_login_ok"))
                 await asyncio.sleep(0.8)
-                await maybe_setup_bot_onboarding(api)
+                await maybe_setup_bot_onboarding(api, lang)
                 return True
             if ver.get("need_password"):
-                console.print("[yellow]Hesabınızda İki Adımlı Doğrulama (2FA) aktif.[/yellow]")
+                console.print(t(lang, "cli_2fa_active"))
                 for _ in range(3):
-                    pwd = Prompt.ask("[cyan]2FA Şifresi[/cyan]", password=True)
-                    with console.status("[cyan]2FA şifresi doğrulanıyor...[/cyan]"):
+                    pwd = Prompt.ask(t(lang, "cli_2fa_prompt"), password=True)
+                    with console.status(t(lang, "cli_verifying_2fa")):
                         ver2 = await api.request("POST", "/setup/verify", {"password": pwd})
                     if ver2.get("ok"):
-                        console.print("[bold green]✓ Telegram hesabına başarıyla giriş yapıldı![/bold green]")
+                        console.print(t(lang, "cli_login_ok"))
                         await asyncio.sleep(0.8)
-                        await maybe_setup_bot_onboarding(api)
+                        await maybe_setup_bot_onboarding(api, lang)
                         return True
-                    console.print(f"[red]Hata:[/red] {ver2.get('error', 'Şifre hatalı.')}")
+                    console.print(f"{t(lang, 'cli_err')} {ver2.get('error', t(lang, 'cli_pwd_err'))}")
                 break
-            console.print(f"[red]Hata:[/red] {ver.get('error', 'Kod doğrulanamadı.')}")
+            console.print(f"{t(lang, 'cli_err')} {ver.get('error', t(lang, 'cli_code_err'))}")
 
-        if not Confirm.ask("Giriş işlemini baştan denemek ister misiniz?", default=True):
+        if not Confirm.ask(t(lang, "cli_retry_login_ask"), default=True):
             return False
 
 
-async def configure_bot_flow(api: DaemonAPI, *, ask_token: bool = True) -> None:
+async def configure_bot_flow(api: DaemonAPI, lang: str, *, ask_token: bool = True) -> None:
     console.print(
         Panel(
-            "[bold]Telegram Yönetim Botu (Opsiyonel)[/bold]\n\n"
-            "1. Telegram'da [cyan]@BotFather[/cyan] ile yeni bir bot oluşturun ([bold]/newbot[/bold]) ve token alın.\n"
-            "2. Bot yalnızca [bold]kendi Telegram hesabınızın ID'sine[/bold] yanıt verir (başkaları erişemez).\n"
-            "3. Hata ve aktarım bildirimleri doğrudan bot sohbetine veya isteğe bağlı bir bildirim kanalına gider.",
-            title="Yönetim Botu Kurulumu",
+            t(lang, "cli_bot_panel"),
+            title=t(lang, "cli_bot_setup_title"),
             border_style="cyan",
             box=box.ROUNDED,
         )
     )
     payload: dict[str, Any] = {}
     if ask_token:
-        token = Prompt.ask("[cyan]Bot Token (@BotFather'dan alınan, iptal için boş bırakın)[/cyan]", default="").strip()
+        token = Prompt.ask(t(lang, "cli_bot_token_prompt"), default="").strip()
         if not token:
-            console.print("[yellow]Bot kurulumu atlandı.[/yellow]")
+            console.print(t(lang, "cli_bot_skipped"))
             return
         payload["token"] = token
 
     notify_chat = Prompt.ask(
-        "[cyan]Bildirim kanalı ID/@kanal (botla özel sohbet için boş bırakıp Enter'a basın)[/cyan]",
+        t(lang, "cli_bot_notify_prompt"),
         default="",
     ).strip()
     payload["notify_chat_id"] = notify_chat
 
-    with console.status("[cyan]Bot doğrulanıyor ve başlatılıyor...[/cyan]"):
+    with console.status(t(lang, "cli_bot_verifying")):
         res = await api.request("POST", "/bot/configure", payload)
 
     if not res.get("ok"):
-        console.print(f"[bold red]Hata:[/bold red] {res.get('error', 'Bot ayarlanamadı.')}")
-        pause_enter()
+        console.print(f"{t(lang, 'cli_err_bold')} {res.get('error', t(lang, 'cli_bot_cfg_err'))}")
+        pause_enter(lang)
         return
 
     bot = res.get("bot") or {}
     uname = bot.get("username") or "bot"
-    target_desc = bot.get("notify_chat_id") or f"Özel sohbet (Admin ID: {bot.get('admin_id')})"
+    target_desc = bot.get("notify_chat_id") or t(lang, "cli_bot_dm_target", aid=bot.get("admin_id"))
+    hint = t(lang, "cli_bot_channel_hint") if bot.get("notify_chat_id") else "."
     console.print(
         Panel(
-            f"[bold green]✓ Yönetim botu aktif edildi: @{uname}[/bold green]\n"
-            f"[bold]Bildirim hedefi:[/bold] {target_desc}\n\n"
-            f"[yellow]Önemli:[/yellow] Telegram'da [bold cyan]@{uname}[/bold cyan] botunu açıp [bold]/start[/bold] tuşuna basın"
-            + (" (ayrı bildirim kanalı girdiyseniz botu o kanala yönetici ekleyin)." if bot.get("notify_chat_id") else "."),
+            t(lang, "cli_bot_enabled_panel", uname=uname, target=target_desc, hint=hint),
             border_style="green",
             box=box.ROUNDED,
         )
     )
-    if Confirm.ask("[cyan]Şimdi test bildirimi gönderilsin mi?[/cyan]", default=True):
-        with console.status("[cyan]Test bildirimi gönderiliyor...[/cyan]"):
+    if Confirm.ask(t(lang, "cli_bot_test_ask"), default=True):
+        with console.status(t(lang, "cli_bot_testing")):
             test_res = await api.request("POST", "/bot/test")
         if test_res.get("ok"):
-            console.print("[bold green]✓ Test bildirimi gönderildi! Telegram'ınızı kontrol edin.[/bold green]")
+            console.print(t(lang, "cli_bot_test_ok"))
         else:
-            console.print(f"[bold yellow]Test bildirimi gönderilemedi:[/bold yellow] {test_res.get('error', '')}")
-    pause_enter()
+            console.print(f"{t(lang, 'cli_bot_test_fail')} {test_res.get('error', '')}")
+    pause_enter(lang)
 
 
-async def maybe_setup_bot_onboarding(api: DaemonAPI) -> None:
+async def maybe_setup_bot_onboarding(api: DaemonAPI, lang: str) -> None:
     bot_res = await api.request("GET", "/bot")
     if (bot_res.get("bot") or {}).get("enabled"):
         return
-    if Confirm.ask(
-        "[cyan]Telefondan yönetim ve hata bildirimleri için Telegram Yönetim Botu eklemek ister misiniz? (Opsiyonel)[/cyan]",
-        default=False,
-    ):
-        await configure_bot_flow(api, ask_token=True)
+    if Confirm.ask(t(lang, "cli_bot_onboard_ask"), default=False):
+        await configure_bot_flow(api, lang, ask_token=True)
 
 
-async def action_bot_settings(api: DaemonAPI) -> None:
+async def action_bot_settings(api: DaemonAPI, lang: str) -> None:
     while True:
         res = await api.request("GET", "/bot")
         bot = res.get("bot") or {}
         console.clear()
         status_str = (
-            f"[bold green]● Aktif (@{bot.get('username') or 'bot'})[/bold green]"
+            t(lang, "cli_bot_status_active", uname=bot.get("username") or "bot")
             if bot.get("running")
-            else ("[yellow]● Yapılandırıldı (başlatılıyor)[/yellow]" if bot.get("enabled") else "[dim]○ Kapalı[/dim]")
+            else (t(lang, "cli_bot_status_starting") if bot.get("enabled") else t(lang, "cli_bot_status_off"))
         )
-        notify_str = bot.get("notify_chat_id") or f"Bot özel sohbeti (ID: {bot.get('admin_id') or '-'})"
+        notify_str = bot.get("notify_chat_id") or t(lang, "cli_bot_dm_chat", aid=bot.get("admin_id") or "-")
         console.print(
             Panel(
-                f"[bold]Durum:[/bold] {status_str}\n"
-                f"[bold]Bot Token:[/bold] {bot.get('token_masked') or '-'}\n"
-                f"[bold]Yetkili Admin ID:[/bold] {bot.get('admin_id') or '-'}\n"
-                f"[bold]Bildirim Hedefi:[/bold] {notify_str}",
-                title="Telegram Yönetim Botu Ayarları",
+                t(
+                    lang,
+                    "cli_bot_info_panel",
+                    status=status_str,
+                    token=bot.get("token_masked") or "-",
+                    aid=bot.get("admin_id") or "-",
+                    notify=notify_str,
+                ),
+                title=t(lang, "cli_bot_settings_title"),
                 border_style="cyan",
                 box=box.ROUNDED,
             )
         )
         menu = Text()
         menu.append("  [1] ", style="bold yellow")
-        menu.append("Bot Token ekle / değiştir\n", style="bold white")
+        menu.append(t(lang, "cli_bot_m1") + "\n", style="bold white")
         if bot.get("enabled"):
             menu.append("  [2] ", style="bold yellow")
-            menu.append("Bildirim kanalını değiştir (DM veya kanal ID)\n", style="bold white")
+            menu.append(t(lang, "cli_bot_m2") + "\n", style="bold white")
             menu.append("  [3] ", style="bold yellow")
-            menu.append("Test bildirimi gönder\n", style="bold white")
+            menu.append(t(lang, "cli_bot_m3") + "\n", style="bold white")
             menu.append("  [4] ", style="bold red")
-            menu.append("Yönetim botunu kapat ve kaldır\n", style="red")
+            menu.append(t(lang, "cli_bot_m4") + "\n", style="red")
         menu.append("  [0] ", style="bold green")
-        menu.append("Ana menüye dön", style="green")
+        menu.append(t(lang, "cli_bot_m0"), style="green")
         console.print(Panel(menu, border_style="blue", box=box.ROUNDED))
 
         valid = ["0", "1", "2", "3", "4"] if bot.get("enabled") else ["0", "1"]
-        choice = Prompt.ask("[cyan]Seçiminiz[/cyan]", choices=valid, default="0")
+        choice = Prompt.ask(t(lang, "cli_choice_cyan"), choices=valid, default="0")
         if choice == "0":
             return
         if choice == "1":
-            await configure_bot_flow(api, ask_token=True)
+            await configure_bot_flow(api, lang, ask_token=True)
         elif choice == "2":
-            await configure_bot_flow(api, ask_token=False)
+            await configure_bot_flow(api, lang, ask_token=False)
         elif choice == "3":
-            with console.status("[cyan]Test bildirimi gönderiliyor...[/cyan]"):
+            with console.status(t(lang, "cli_bot_testing")):
                 test_res = await api.request("POST", "/bot/test")
             if test_res.get("ok"):
-                console.print("[bold green]✓ Test bildirimi başarıyla gönderildi![/bold green]")
+                console.print(t(lang, "cli_bot_test_ok2"))
             else:
-                console.print(f"[bold red]Hata:[/bold red] {test_res.get('error', 'Gönderilemedi.')}")
-            pause_enter()
+                console.print(f"{t(lang, 'cli_err_bold')} {test_res.get('error', t(lang, 'cli_bot_send_err'))}")
+            pause_enter(lang)
         elif choice == "4":
-            if Confirm.ask("[bold red]Yönetim botu kapatılıp token silinsin mi?[/bold red]", default=False):
+            if Confirm.ask(t(lang, "cli_bot_disable_ask"), default=False):
                 await api.request("POST", "/bot/disable")
-                console.print("[yellow]Yönetim botu kapatıldı.[/yellow]")
+                console.print(t(lang, "cli_bot_disabled_msg"))
                 await asyncio.sleep(0.8)
 
 
 def pick_channel(
     channels: list[dict[str, Any]],
     *,
+    lang: str,
     title: str,
     subtitle: str,
     step_header: str = "",
@@ -562,8 +585,8 @@ def pick_channel(
         if (not writable_only or ch.get("can_post")) and (exclude_id is None or ch["id"] != exclude_id)
     ]
     if not pool:
-        console.print("[bold red]Uygun kanal bulunamadı.[/bold red]")
-        pause_enter()
+        console.print(t(lang, "cli_no_channels"))
+        pause_enter(lang)
         return None
 
     filtered = pool
@@ -580,7 +603,7 @@ def pick_channel(
             notice = ""
 
         table = Table(
-            title=f"{title}" + (f" [dim](filtre: '{query}')[/dim]" if query else ""),
+            title=f"{title}" + (t(lang, "cli_filter_suffix", query=query) if query else ""),
             caption=subtitle,
             box=box.ROUNDED,
             header_style="bold cyan",
@@ -588,24 +611,24 @@ def pick_channel(
             expand=True,
         )
         table.add_column("#", justify="right", style="bold yellow", width=4)
-        table.add_column("Tür", width=11)
-        table.add_column("Kanal / Sohbet Adı", style="bold white")
-        table.add_column("Kullanıcı Adı", style="dim")
-        table.add_column("Özellik", width=18)
+        table.add_column(t(lang, "col_type"), width=11)
+        table.add_column(t(lang, "col_channel"), style="bold white")
+        table.add_column(t(lang, "col_username"), style="dim")
+        table.add_column(t(lang, "col_flags"), width=18)
 
         shown = filtered[:40]
         for idx, ch in enumerate(shown, start=1):
             flags = []
             if ch.get("protected"):
-                flags.append("[yellow]🔒 Korumalı[/yellow]")
+                flags.append(t(lang, "flag_protected"))
             else:
-                flags.append("[green]Açık[/green]")
+                flags.append(t(lang, "flag_open"))
             if ch.get("can_post"):
-                flags.append("[cyan]✎ Yazılabilir[/cyan]")
+                flags.append(t(lang, "flag_writable"))
             uname = f"@{ch['username']}" if ch.get("username") else str(ch["id"])
             table.add_row(
                 str(idx),
-                KIND_LABELS.get(ch.get("kind", ""), ch.get("kind", "")),
+                kind_label(lang, ch.get("kind", "")),
                 ch["title"],
                 uname,
                 " ".join(flags),
@@ -613,11 +636,9 @@ def pick_channel(
 
         console.print(table)
         if len(filtered) > 40:
-            console.print(f"[dim]İlk 40 kayıt gösteriliyor (toplam {len(filtered)}). Aramak için metin yazın.[/dim]")
+            console.print(t(lang, "cli_showing_40", total=len(filtered)))
 
-        choice = Prompt.ask(
-            "[cyan]Numara seçin, arama metni yazın, [bold]*[/bold] ile filtreyi temizleyin veya [bold]0[/bold] iptal[/cyan]"
-        ).strip()
+        choice = Prompt.ask(t(lang, "cli_pick_prompt")).strip()
 
         if choice == "0":
             return None
@@ -629,7 +650,7 @@ def pick_channel(
             num = int(choice)
             if 1 <= num <= len(shown):
                 return shown[num - 1]
-            notice = "[red]Geçersiz numara.[/red]"
+            notice = t(lang, "cli_invalid_num")
             continue
 
         query = choice.lower()
@@ -641,28 +662,29 @@ def pick_channel(
             or query in str(ch["id"])
         ]
         if not matches:
-            notice = f"[yellow]'{choice}' için eşleşen kanal bulunamadı.[/yellow]"
+            notice = t(lang, "cli_no_match", choice=choice)
             query = ""
             filtered = pool
         else:
             filtered = matches
 
 
-async def action_add_worker(api: DaemonAPI) -> None:
-    with console.status("[cyan]Telegram hesabındaki kanallar yükleniyor...[/cyan]"):
+async def action_add_worker(api: DaemonAPI, lang: str) -> None:
+    with console.status(t(lang, "cli_loading_channels")):
         res = await api.request("GET", "/channels")
 
     if not res.get("ok"):
-        console.print(f"[bold red]Kanallar alınamadı:[/bold red] {res.get('error', 'Bilinmeyen hata')}")
-        pause_enter()
+        console.print(f"{t(lang, 'cli_channels_err')} {res.get('error', t(lang, 'cli_unknown_err'))}")
+        pause_enter(lang)
         return
 
     channels = res.get("channels") or []
     source = pick_channel(
         channels,
-        title="Kaynak Kanallar (Videoların Alınacağı Kanal)",
-        subtitle="Korumalı kanallardaki videolar sıfır-disk RAM akışıyla aktarılır.",
-        step_header="[bold cyan]Adım 1/3 · Kaynak Kanal Seçimi[/bold cyan]",
+        lang=lang,
+        title=t(lang, "cli_src_title"),
+        subtitle=t(lang, "cli_src_sub"),
+        step_header=t(lang, "cli_step1"),
         writable_only=False,
     )
     if not source:
@@ -670,10 +692,11 @@ async def action_add_worker(api: DaemonAPI) -> None:
 
     target = pick_channel(
         channels,
-        title="Hedef Kanallar (Videoların Kopyalanacağı Kanal)",
-        subtitle="Yalnızca gönderim yetkiniz olan kanallar ve Kayıtlı Mesajlar listelenir.",
-        step_header="[bold cyan]Adım 2/3 · Hedef Kanal Seçimi[/bold cyan]",
-        context_line=f"[dim]Seçilen kaynak:[/dim] [bold white]{source['title']}[/bold white]",
+        lang=lang,
+        title=t(lang, "cli_dst_title"),
+        subtitle=t(lang, "cli_dst_sub"),
+        step_header=t(lang, "cli_step2"),
+        context_line=t(lang, "cli_selected_src", title=source["title"]),
         writable_only=True,
         exclude_id=source["id"],
     )
@@ -681,44 +704,42 @@ async def action_add_worker(api: DaemonAPI) -> None:
         return
 
     console.clear()
-    console.rule("[bold cyan]Adım 3/3 · Worker Seçenekleri[/bold cyan]")
-    console.print(
-        "  [bold yellow]1[/bold yellow] · Geçmiş videolar + yeni gelenler [dim](önerilen)[/dim]\n"
-        "  [bold yellow]2[/bold yellow] · Sadece yeni gelen videolar [dim](canlı takip)[/dim]\n"
-        "  [bold yellow]3[/bold yellow] · Sadece geçmiş videolar [dim](tek seferlik arşiv)[/dim]"
-    )
-    mode_choice = Prompt.ask("[cyan]Kopyalama modu[/cyan]", choices=["1", "2", "3"], default="1")
+    console.rule(t(lang, "cli_step3"))
+    console.print(t(lang, "cli_modes_list"))
+    mode_choice = Prompt.ask(t(lang, "cli_mode_prompt"), choices=["1", "2", "3"], default="1")
     mode = {"1": "both", "2": "live", "3": "history"}[mode_choice]
-    keep_caption = Confirm.ask("[cyan]Orijinal video açıklaması (caption) korunsun mu?[/cyan]", default=True)
-    strip_spoiler = Confirm.ask("[cyan]Blurlu (spoiler) videolardaki bulanıklık kaldırılsın mı?[/cyan]", default=True)
+    keep_caption = Confirm.ask(t(lang, "cli_cap_ask"), default=True)
+    strip_spoiler = Confirm.ask(t(lang, "cli_sp_ask"), default=True)
     default_name = f"{source['title']} → {target['title']}"
-    name = Prompt.ask("[cyan]Worker adı[/cyan]", default=default_name).strip() or default_name
+    name = Prompt.ask(t(lang, "cli_worker_name_prompt"), default=default_name).strip() or default_name
 
-    method_note = (
-        "Sıfır-disk MTProto RAM akışı (korumalı kanal)"
-        if source.get("protected")
-        else "Sunucu-içi anında kopyalama (korumasız) / sıfır-disk yedek"
-    )
+    method_note = t(lang, "cli_method_protected") if source.get("protected") else t(lang, "cli_method_open")
     console.print(
         Panel(
-            f"[bold]Worker Adı:[/bold] {name}\n"
-            f"[bold]Kaynak Kanal:[/bold] {source['title']} [dim]({source['id']})[/dim]\n"
-            f"[bold]Hedef Kanal:[/bold] {target['title']} [dim]({target['id']})[/dim]\n"
-            f"[bold]Mod:[/bold] {MODE_LABELS[mode]}\n"
-            f"[bold]Açıklama (Caption):[/bold] {'Korunacak' if keep_caption else 'Kaldırılacak'}\n"
-            f"[bold]Blur / Spoiler:[/bold] {'Kaldırılacak' if strip_spoiler else 'Korunacak'}\n"
-            f"[bold]Aktarım Yöntemi:[/bold] [cyan]{method_note}[/cyan]",
-            title="Özet Onay",
+            t(
+                lang,
+                "cli_summary_panel",
+                name=name,
+                src=source["title"],
+                src_id=source["id"],
+                dst=target["title"],
+                dst_id=target["id"],
+                mode=mode_label(lang, mode),
+                cap=t(lang, "val_will_keep") if keep_caption else t(lang, "val_will_remove"),
+                sp=t(lang, "val_will_remove") if strip_spoiler else t(lang, "val_will_keep"),
+                method=method_note,
+            ),
+            title=t(lang, "cli_summary_title"),
             border_style="green",
             box=box.ROUNDED,
         )
     )
-    if not Confirm.ask("[bold green]Bu worker oluşturulsun ve hemen başlatılsın mı?[/bold green]", default=True):
-        console.print("[yellow]İptal edildi.[/yellow]")
-        pause_enter()
+    if not Confirm.ask(t(lang, "cli_create_confirm"), default=True):
+        console.print(t(lang, "cli_cancelled"))
+        pause_enter(lang)
         return
 
-    with console.status("[cyan]Worker oluşturuluyor...[/cyan]"):
+    with console.status(t(lang, "cli_creating_worker")):
         created = await api.request(
             "POST",
             "/workers",
@@ -738,32 +759,32 @@ async def action_add_worker(api: DaemonAPI) -> None:
         )
     if created.get("ok"):
         w = created["worker"]
-        console.print(f"[bold green]✓ Worker #{w['id']} oluşturuldu ve arka planda çalışmaya başladı![/bold green]")
+        console.print(t(lang, "cli_worker_created", wid=w["id"]))
     else:
-        console.print(f"[bold red]Hata:[/bold red] {created.get('error', 'Worker oluşturulamadı.')}")
-    pause_enter()
+        console.print(f"{t(lang, 'cli_err_bold')} {created.get('error', t(lang, 'cli_worker_create_err'))}")
+    pause_enter(lang)
 
 
-def build_workers_table(workers: list[dict[str, Any]]) -> Table:
+def build_workers_table(workers: list[dict[str, Any]], lang: str) -> Table:
     table = Table(
-        title="Kayıtlı Workerlar",
+        title=t(lang, "cli_workers_title"),
         box=box.ROUNDED,
         header_style="bold cyan",
         border_style="blue",
         expand=True,
     )
     table.add_column("ID", justify="right", style="bold yellow", width=4)
-    table.add_column("Worker", style="bold white")
-    table.add_column("Kaynak → Hedef")
-    table.add_column("Mod", width=13)
-    table.add_column("Durum / İlerleme", width=22)
-    table.add_column("Aktarılan", justify="right", style="green", width=10)
-    table.add_column("Hata", justify="right", style="red", width=6)
+    table.add_column(t(lang, "col_worker"), style="bold white")
+    table.add_column(t(lang, "col_route"))
+    table.add_column(t(lang, "col_mode"), width=13)
+    table.add_column(t(lang, "col_status"), width=22)
+    table.add_column(t(lang, "col_copied"), justify="right", style="green", width=10)
+    table.add_column(t(lang, "col_errors"), justify="right", style="red", width=6)
 
     for w in workers:
         rt = w.get("runtime") or {}
         phase = rt.get("phase", "idle")
-        badge = PHASE_BADGES.get(phase, phase)
+        badge = cli_phase_badge(lang, phase)
         if phase == "copying":
             fname = (rt.get("current_file") or "")[:18]
             badge = f"{badge}\n[dim]{rt.get('progress_pct', 0)}% · {fname}[/dim]"
@@ -774,15 +795,15 @@ def build_workers_table(workers: list[dict[str, Any]]) -> Table:
         route = f"{lock}{w['source_title']}\n[dim]↳ {w['target_title']}[/dim]"
         tags: list[str] = []
         if not w.get("keep_caption"):
-            tags.append("açıklamasız")
+            tags.append(t(lang, "tag_no_caption"))
         if w.get("strip_spoiler"):
-            tags.append("blursuz")
+            tags.append(t(lang, "tag_no_blur"))
         tag_str = f"\n[dim]({', '.join(tags)})[/dim]" if tags else ""
         table.add_row(
             str(w["id"]),
             w["name"],
             route,
-            MODE_LABELS.get(w["mode"], w["mode"]) + tag_str,
+            mode_label(lang, w["mode"]) + tag_str,
             badge,
             str(w.get("copied_count", 0)),
             str(w.get("failed_count", 0)),
@@ -790,15 +811,8 @@ def build_workers_table(workers: list[dict[str, Any]]) -> Table:
     return table
 
 
-async def action_view_workers(api: DaemonAPI) -> None:
-    footer_markup = (
-        "[dim]Seçenekler:[/dim]  "
-        "[bold yellow]r[/bold yellow] Yenile   "
-        "[bold yellow]p[/bold yellow] Duraklat/Devam   "
-        "[bold yellow]a[/bold yellow] Ad değiştir   "
-        "[bold yellow]l[/bold yellow] Worker logları   "
-        "[bold yellow]Enter[/bold yellow] Ana menü"
-    )
+async def action_view_workers(api: DaemonAPI, lang: str) -> None:
+    footer_markup = t(lang, "cli_workers_footer")
 
     async def fetch_workers() -> tuple[Any, list[dict[str, Any]], Any, bool]:
         res = await api.request("GET", "/workers")
@@ -807,7 +821,7 @@ async def action_view_workers(api: DaemonAPI) -> None:
             (w.get("runtime") or {}).get("phase") in ("copying", "history", "starting")
             for w in ws
         )
-        screen = Group(build_workers_table(ws), Text.from_markup(footer_markup))
+        screen = Group(build_workers_table(ws, lang), Text.from_markup(footer_markup))
         return screen, ws, _workers_snapshot(ws), transferring
 
     while True:
@@ -815,17 +829,18 @@ async def action_view_workers(api: DaemonAPI) -> None:
         workers = res.get("workers") or []
         if not workers:
             console.clear()
-            console.print(Panel("[dim]Henüz kayıtlı worker yok. Ana menüden yeni worker ekleyebilirsiniz.[/dim]", border_style="blue"))
-            pause_enter()
+            console.print(Panel(t(lang, "cli_no_workers"), border_style="blue"))
+            pause_enter(lang)
             return
 
         cmd_raw, workers = await live_prompt(
             fetch_workers,
-            "[cyan]İşlem[/cyan]: ",
-            fallback_prompt="[cyan]İşlem[/cyan]",
+            t(lang, "cli_action_markup"),
+            fallback_prompt=t(lang, "cli_action_prompt"),
             default="",
             show_default=False,
             interval=LIVE_REFRESH_SEC,
+            lang=lang,
         )
         cmd = cmd_raw.lower()
         if cmd == "":
@@ -833,86 +848,86 @@ async def action_view_workers(api: DaemonAPI) -> None:
         if cmd == "r":
             continue
         if cmd == "p":
-            wid = Prompt.ask("[cyan]Duraklatılacak/devam ettirilecek Worker ID[/cyan]").strip()
+            wid = Prompt.ask(t(lang, "cli_toggle_prompt")).strip()
             if wid.isdigit():
                 toggled = await api.request("POST", f"/workers/{wid}/toggle")
                 if toggled.get("ok"):
-                    state = "aktif edildi" if toggled["worker"]["enabled"] else "duraklatıldı"
-                    console.print(f"[green]✓ Worker #{wid} {state}.[/green]")
+                    state = t(lang, "cli_state_enabled") if toggled["worker"]["enabled"] else t(lang, "cli_state_paused")
+                    console.print(t(lang, "cli_toggle_ok", wid=wid, state=state))
                 else:
-                    console.print(f"[red]Hata:[/red] {toggled.get('error', 'İşlem başarısız.')}")
+                    console.print(f"{t(lang, 'cli_err')} {toggled.get('error', t(lang, 'cli_op_failed'))}")
                 await asyncio.sleep(0.8)
             continue
         if cmd in ("a", "n"):
-            wid = Prompt.ask("[cyan]Adı değiştirilecek Worker ID[/cyan]").strip()
+            wid = Prompt.ask(t(lang, "cli_rename_id_prompt")).strip()
             if wid.isdigit():
                 target = next((w for w in workers if int(w["id"]) == int(wid)), None)
                 if not target:
-                    console.print("[red]Bu ID ile worker bulunamadı.[/red]")
+                    console.print(t(lang, "cli_worker_not_found"))
                     await asyncio.sleep(0.8)
                     continue
-                console.print(f"[dim]Mevcut ad:[/dim] [white]{target['name']}[/white]")
-                new_name = Prompt.ask("[cyan]Yeni worker adı (iptal için boş bırakın)[/cyan]", default="", show_default=False).strip()
+                console.print(t(lang, "cli_current_name", name=target["name"]))
+                new_name = Prompt.ask(t(lang, "cli_new_name_prompt"), default="", show_default=False).strip()
                 if not new_name:
                     continue
                 renamed = await api.request("POST", f"/workers/{wid}/rename", {"name": new_name})
                 if renamed.get("ok"):
-                    console.print(f"[green]✓ Worker #{wid} adı güncellendi: {renamed['worker']['name']}[/green]")
+                    console.print(t(lang, "cli_rename_ok", wid=wid, name=renamed["worker"]["name"]))
                 else:
-                    console.print(f"[red]Hata:[/red] {renamed.get('error', 'İşlem başarısız.')}")
+                    console.print(f"{t(lang, 'cli_err')} {renamed.get('error', t(lang, 'cli_op_failed'))}")
                 await asyncio.sleep(0.8)
             continue
         if cmd == "l":
-            wid = Prompt.ask("[cyan]Logları görüntülenecek Worker ID[/cyan]").strip()
+            wid = Prompt.ask(t(lang, "cli_logs_id_prompt")).strip()
             if wid.isdigit():
-                await action_view_logs(api, worker_id=int(wid))
+                await action_view_logs(api, lang, worker_id=int(wid))
             continue
 
 
-async def action_delete_worker(api: DaemonAPI) -> None:
+async def action_delete_worker(api: DaemonAPI, lang: str) -> None:
     res = await api.request("GET", "/workers")
     workers = res.get("workers") or []
     if not workers:
-        console.print("[yellow]Silinecek worker bulunmuyor.[/yellow]")
-        pause_enter()
+        console.print(t(lang, "cli_no_delete_workers"))
+        pause_enter(lang)
         return
 
-    console.print(build_workers_table(workers))
-    wid = Prompt.ask("[cyan]Silinecek Worker ID (iptal için 0)[/cyan]", default="0").strip()
+    console.print(build_workers_table(workers, lang))
+    wid = Prompt.ask(t(lang, "cli_delete_id_prompt"), default="0").strip()
     if wid == "0" or not wid.isdigit():
         return
     target = next((w for w in workers if int(w["id"]) == int(wid)), None)
     if not target:
-        console.print("[red]Bu ID ile worker bulunamadı.[/red]")
-        pause_enter()
+        console.print(t(lang, "cli_worker_not_found"))
+        pause_enter(lang)
         return
 
     if not Confirm.ask(
-        f"[bold red]Worker #{target['id']} ({target['name']}) kalıcı olarak silinsin mi?[/bold red]",
+        t(lang, "cli_delete_confirm", wid=target["id"], name=target["name"]),
         default=False,
     ):
         return
 
     deleted = await api.request("DELETE", f"/workers/{wid}")
     if deleted.get("ok"):
-        console.print(f"[bold green]✓ Worker #{wid} durduruldu ve silindi.[/bold green]")
+        console.print(t(lang, "cli_delete_ok", wid=wid))
     else:
-        console.print(f"[red]Hata:[/red] {deleted.get('error', 'Silinemedi.')}")
-    pause_enter()
+        console.print(f"{t(lang, 'cli_err')} {deleted.get('error', t(lang, 'cli_delete_err'))}")
+    pause_enter(lang)
 
 
-async def action_view_logs(api: DaemonAPI, worker_id: int | None = None) -> None:
+async def action_view_logs(api: DaemonAPI, lang: str, worker_id: int | None = None) -> None:
     while True:
         qs = f"?limit=45&worker_id={worker_id}" if worker_id is not None else "?limit=45"
         res = await api.request("GET", f"/logs{qs}")
         logs = res.get("logs") or []
         console.clear()
-        title = f"Worker #{worker_id} Logları" if worker_id is not None else "Sistem Logları (Son 45)"
+        title = t(lang, "cli_worker_logs_title", wid=worker_id) if worker_id is not None else t(lang, "cli_sys_logs_title")
         table = Table(title=title, box=box.SIMPLE_HEAVY, header_style="bold cyan", expand=True)
-        table.add_column("Zaman (UTC)", style="dim", width=19)
-        table.add_column("Seviye", width=7)
-        table.add_column("Kaynak", width=7)
-        table.add_column("Mesaj")
+        table.add_column(t(lang, "col_time"), style="dim", width=19)
+        table.add_column(t(lang, "col_level"), width=7)
+        table.add_column(t(lang, "col_source"), width=7)
+        table.add_column(t(lang, "col_message"))
 
         level_styles = {"INFO": "green", "WARN": "yellow", "ERROR": "bold red"}
         for row in logs:
@@ -922,47 +937,49 @@ async def action_view_logs(api: DaemonAPI, worker_id: int | None = None) -> None
             table.add_row(row.get("ts", ""), f"[{style}]{lvl}[/{style}]", src, row.get("message", ""))
 
         if not logs:
-            console.print(Panel("[dim]Henüz log kaydı yok.[/dim]", title=title, border_style="blue"))
+            console.print(Panel(t(lang, "cli_no_logs"), title=title, border_style="blue"))
         else:
             console.print(table)
 
-        cmd = Prompt.ask("[dim][r] Yenile · [Enter] Geri[/dim]", default="", show_default=False).strip().lower()
+        cmd = Prompt.ask(t(lang, "cli_logs_footer"), default="", show_default=False).strip().lower()
         if cmd != "r":
             return
 
 
-async def action_account_settings(api: DaemonAPI, status: dict[str, Any]) -> None:
+async def action_account_settings(api: DaemonAPI, status: dict[str, Any], lang: str) -> None:
     acc = status.get("account") or {}
     console.print(
         Panel(
-            f"[bold]API ID:[/bold] {status.get('api_id', '-')}\n"
-            f"[bold]Hesap:[/bold] {acc.get('name', '-')} "
-            f"(@{acc.get('username') or '-'})\n"
-            f"[bold]Telefon:[/bold] {acc.get('phone') or status.get('phone') or '-'}\n"
-            f"[bold]Durum:[/bold] {'Yetkilendirilmiş' if status.get('authorized') else 'Bağlı değil'}",
-            title="Telegram Hesap & API Ayarları",
+            t(
+                lang,
+                "cli_account_panel",
+                api_id=status.get("api_id", "-"),
+                name=acc.get("name", "-"),
+                uname=acc.get("username") or "-",
+                phone=acc.get("phone") or status.get("phone") or "-",
+                auth=t(lang, "cli_auth_yes") if status.get("authorized") else t(lang, "cli_auth_no"),
+            ),
+            title=t(lang, "cli_account_title"),
             border_style="cyan",
             box=box.ROUNDED,
         )
     )
-    if Confirm.ask("[yellow]Telegram oturumunu ve API bilgilerini sıfırlayıp yeniden giriş yapmak ister misiniz?[/yellow]", default=False):
+    if Confirm.ask(t(lang, "cli_reset_confirm"), default=False):
         await api.request("POST", "/setup/reset")
-        console.print("[yellow]Ayarlar sıfırlandı. Yeniden kurulum başlatılıyor...[/yellow]")
+        console.print(t(lang, "cli_reset_done"))
         new_status = await api.request("GET", "/status")
-        await run_setup_wizard(api, new_status)
+        cur_lang = _set_lang(new_status.get("lang"))
+        await run_setup_wizard(api, new_status, cur_lang)
     else:
-        pause_enter()
+        pause_enter(lang)
 
 
-def print_safe_exit() -> None:
+def print_safe_exit(lang: str | None = None) -> None:
+    code = normalize_lang(lang or _current_lang)
     console.print()
     console.print(
         Panel(
-            "[bold green]✓ Güvenli çıkış yapıldı.[/bold green]\n"
-            "Docker Compose [bold cyan]tgworker[/bold cyan] servisi ve tüm aktif workerlar "
-            "[bold]arka planda çalışmaya devam ediyor[/bold].\n\n"
-            "[dim]Yönetim ekranını tekrar açmak için:[/dim] [bold white]./startcli.sh[/bold white]\n"
-            "[dim]Canlı konteyner logları için:[/dim]       [bold white]docker compose logs -f[/bold white]",
+            t(code, "cli_safe_exit_panel"),
             border_style="green",
             box=box.ROUNDED,
         )
@@ -971,59 +988,66 @@ def print_safe_exit() -> None:
 
 async def run_cli() -> None:
     if not SOCK_PATH.exists():
+        lang = _read_saved_lang()
         console.print(
             Panel(
-                "[bold red]Arka plan servisi (tgworker) çalışmıyor![/bold red]\n"
-                "Lütfen önce [bold white]./startcli.sh[/bold white] veya [bold white]docker compose up -d[/bold white] çalıştırın.",
+                t(lang, "cli_daemon_down"),
                 border_style="red",
             )
         )
         sys.exit(1)
 
     async with DaemonAPI() as api:
-        menu_panel = build_main_menu_panel()
-
         async def fetch_main_menu() -> tuple[Any, dict[str, Any], Any, bool]:
             st = await api.request("GET", "/status")
+            cur_lang = _set_lang(st.get("lang"))
             transferring = bool(st.get("active_transfers"))
-            screen = Group(build_header_panel(st), menu_panel)
+            screen = Group(build_header_panel(st, lang=cur_lang), build_main_menu_panel(cur_lang))
             return screen, st, _status_snapshot(st), transferring
 
         while True:
             status = await api.request("GET", "/status")
+            lang = _set_lang(status.get("lang"))
 
             if not status.get("authorized"):
-                render_header(status)
-                ok = await run_setup_wizard(api, status)
+                render_header(status, lang=lang)
+                ok = await run_setup_wizard(api, status, lang)
                 if not ok:
-                    print_safe_exit()
+                    print_safe_exit(_current_lang)
                     return
                 continue
 
             choice, status = await live_prompt(
                 fetch_main_menu,
-                "[bold cyan]Seçiminiz[/bold cyan] [magenta][0/1/2/3/4/5/6][/magenta] [cyan](2)[/cyan]: ",
-                fallback_prompt="[bold cyan]Seçiminiz[/bold cyan]",
-                choices=["0", "1", "2", "3", "4", "5", "6"],
+                t(lang, "cli_choice_markup"),
+                fallback_prompt=t(lang, "cli_choice_label"),
+                choices=["0", "1", "2", "3", "4", "5", "6", "7"],
                 default="2",
                 show_default=True,
                 interval=LIVE_REFRESH_SEC,
+                lang=lang,
             )
+            lang = _set_lang(status.get("lang"))
 
             if choice == "1":
-                await action_add_worker(api)
+                await action_add_worker(api, lang)
             elif choice == "2":
-                await action_view_workers(api)
+                await action_view_workers(api, lang)
             elif choice == "3":
-                await action_delete_worker(api)
+                await action_delete_worker(api, lang)
             elif choice == "4":
-                await action_view_logs(api)
+                await action_view_logs(api, lang)
             elif choice == "5":
-                await action_account_settings(api, status)
+                await action_account_settings(api, status, lang)
             elif choice == "6":
-                await action_bot_settings(api)
+                await action_bot_settings(api, lang)
+            elif choice == "7":
+                new_lang = "en" if lang == "tr" else "tr"
+                res = await api.request("POST", "/settings/language", {"lang": new_lang})
+                if res.get("ok"):
+                    _set_lang(res.get("lang", new_lang))
             elif choice == "0":
-                print_safe_exit()
+                print_safe_exit(lang)
                 return
 
 
