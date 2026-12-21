@@ -20,8 +20,10 @@ from telethon.tl.types import (
     DocumentAttributeAnimated,
     DocumentAttributeFilename,
     DocumentAttributeVideo,
+    InputDocument,
     InputFile,
     InputFileBig,
+    InputMediaDocument,
     InputMediaUploadedDocument,
     Message,
     PhotoSize,
@@ -136,42 +138,87 @@ async def relay_video_zero_disk(
     *,
     source_protected: bool,
     keep_caption: bool = True,
+    strip_spoiler: bool = False,
     progress_cb: Callable[[int, int], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
 ) -> RelayStats:
     """
     Copy a Telegram video directly to target channel with ZERO disk writes.
-    1) Unprotected channels: instant server-side ForwardMessagesRequest (drop_author=True).
+    1) Unprotected channels: instant server-side ForwardMessagesRequest (drop_author=True),
+       or zero-byte InputMediaDocument(spoiler=False) when strip_spoiler=True on spoilered videos.
     2) Protected (noforwards) channels: Option 2 parallel pipelined MTProto streaming
        (4x parallel 512 KiB download workers -> bounded 3 MiB RAM queue -> 4x parallel
        512 KiB upload workers + concurrent thumbnail copy -> SendMediaRequest).
     """
     started = time.monotonic()
     size = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
+    has_spoiler = bool(getattr(getattr(msg, "media", None), "spoiler", False))
 
     # Tier 1: Zero-byte instant server-side copy for unprotected channels.
     if not source_protected and not getattr(msg, "noforwards", False):
-        try:
-            await _invoke_with_flood(
-                client,
-                ForwardMessagesRequest(
-                    from_peer=src_entity,
-                    id=[msg.id],
-                    to_peer=dst_entity,
-                    random_id=[_random_long()],
-                    drop_author=True,
-                    drop_media_captions=not keep_caption,
-                ),
-                log_cb,
-            )
-            if progress_cb and size > 0:
-                progress_cb(size, size)
-            return RelayStats("forwarded", size, max(0.001, time.monotonic() - started))
-        except (ChatForwardsRestrictedError, MessageIdInvalidError):
-            pass
-        except Exception as exc:
-            if "FORWARDS_RESTRICTED" not in str(exc).upper() and "PROTECTED" not in str(exc).upper():
-                raise
+        if strip_spoiler and has_spoiler and getattr(msg, "document", None) is not None:
+            for ref_attempt in range(2):
+                try:
+                    doc = msg.document
+                    caption = (msg.message or "") if keep_caption else ""
+                    entities = msg.entities if (keep_caption and caption and msg.entities) else None
+                    await _invoke_with_flood(
+                        client,
+                        SendMediaRequest(
+                            peer=dst_entity,
+                            media=InputMediaDocument(
+                                id=InputDocument(
+                                    id=doc.id,
+                                    access_hash=doc.access_hash,
+                                    file_reference=doc.file_reference,
+                                ),
+                                spoiler=False,
+                            ),
+                            message=caption,
+                            entities=entities,
+                            random_id=_random_long(),
+                        ),
+                        log_cb,
+                    )
+                    if progress_cb and size > 0:
+                        progress_cb(size, size)
+                    return RelayStats("forwarded", size, max(0.001, time.monotonic() - started))
+                except FileReferenceExpiredError:
+                    if ref_attempt >= 1:
+                        break
+                    refreshed = await client.get_messages(src_entity, ids=msg.id)
+                    if not refreshed or not is_video_message(refreshed):
+                        break
+                    msg = refreshed
+                except (ChatForwardsRestrictedError, MessageIdInvalidError):
+                    break
+                except Exception as exc:
+                    up = str(exc).upper()
+                    if "FORWARDS_RESTRICTED" in up or "PROTECTED" in up or "MEDIA_EMPTY" in up:
+                        break
+                    raise
+        else:
+            try:
+                await _invoke_with_flood(
+                    client,
+                    ForwardMessagesRequest(
+                        from_peer=src_entity,
+                        id=[msg.id],
+                        to_peer=dst_entity,
+                        random_id=[_random_long()],
+                        drop_author=True,
+                        drop_media_captions=not keep_caption,
+                    ),
+                    log_cb,
+                )
+                if progress_cb and size > 0:
+                    progress_cb(size, size)
+                return RelayStats("forwarded", size, max(0.001, time.monotonic() - started))
+            except (ChatForwardsRestrictedError, MessageIdInvalidError):
+                pass
+            except Exception as exc:
+                if "FORWARDS_RESTRICTED" not in str(exc).upper() and "PROTECTED" not in str(exc).upper():
+                    raise
 
     # Tier 2: Option 2 zero-disk parallel pipelined MTProto relay.
     for ref_attempt in range(2):
@@ -181,6 +228,7 @@ async def relay_video_zero_disk(
                 msg,
                 dst_entity,
                 keep_caption=keep_caption,
+                strip_spoiler=strip_spoiler,
                 progress_cb=progress_cb,
                 log_cb=log_cb,
             )
@@ -202,6 +250,7 @@ async def _stream_chunks_pipelined(
     dst_entity: Any,
     *,
     keep_caption: bool,
+    strip_spoiler: bool,
     progress_cb: Callable[[int, int], None] | None,
     log_cb: Callable[[str], None] | None,
 ) -> int:
@@ -365,6 +414,8 @@ async def _stream_chunks_pipelined(
 
     caption = (msg.message or "") if keep_caption else ""
     entities = msg.entities if (keep_caption and caption and msg.entities) else None
+    has_spoiler = bool(getattr(getattr(msg, "media", None), "spoiler", False))
+    target_spoiler = has_spoiler and (not strip_spoiler)
 
     await _invoke_with_flood(
         client,
@@ -374,6 +425,7 @@ async def _stream_chunks_pipelined(
                 file=input_file,
                 mime_type=mime_type,
                 attributes=attributes,
+                spoiler=target_spoiler,
                 thumb=uploaded_thumb,
             ),
             message=caption,

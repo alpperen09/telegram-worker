@@ -17,9 +17,10 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
   - Otomatik olarak **yalnızca kendi Telegram hesabınızın ID’sine kilitlenir**; başka kullanıcılar bota erişemez.
   - Telefondan butonlarla yeni worker ekleyebilir, workerları görüntüleyip duraklatabilir/silebilir ve logları okuyabilirsiniz.
   - Video aktarım hatası, kanal çözümleme hatası, hız sınırı (`FloodWait`) veya geçmiş tarama tamamlandığında anında bot sohbetine (veya seçtiğiniz ayrı bir bildirim kanalına) bildirim gönderir.
-- **Çoklu worker yönetimi**:
-  - **Yeni worker ekle**: Bağlı Telegram hesabındaki tüm kanalları/grupları listeler (arama destekli); önce kaynak kanalı, sonra yazma yetkinizin olduğu hedef kanalı seçmenizi ister.
-  - **Workerları görüntüle & yönet**: Anlık durum, aktarılan/hata sayıları, canlı yüzde ilerlemesi, duraklat/devam ettir ve worker bazlı loglar.
+- **İsteğe bağlı blur / spoiler kaldırma**: Blurlu (`spoiler`) videolara sahip kanallardan kopyalama yaparken worker bazında blur’u kaldırmayı veya korumayı seçebilirsiniz; korumasız kanallarda sıfır trafikle anında, korumalı kanallarda sıfır-disk akışla uygulanır.
+- **Çoklu worker yönetimi & canlı ekran**:
+  - **Yeni worker ekle**: Bağlı Telegram hesabındaki tüm kanalları/grupları listeler (arama sonrası önceki listeyi temizleyerek yalnızca son sonuçları gösterir); önce kaynak kanalı, sonra yazma yetkinizin olduğu hedef kanalı seçmenizi ister.
+  - **Workerları görüntüle & yönet**: Aktarım sürerken **2 saniyede bir otomatik canlı yenilenen** tablo ve üst durum kartı; worker’ı durdurmadan `a` ile ad değiştirme, `p` ile duraklat/devam ettir ve `l` ile worker logları.
   - **Worker sil**: Seçilen worker’ı anında durdurur ve kaldırır.
 - **Esnek kopyalama modları**:
   - **Geçmiş + Yeni videolar**: Kanaldaki eski videoları baştan sona sırayla aktarır, ardından yeni gelen videoları canlı takip eder.
@@ -46,8 +47,8 @@ Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** 
 ### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
 
 ```bash
-curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.2/telegram-worker-v0.2.zip
-unzip telegram-worker-v0.2.zip
+curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.3/telegram-worker-v0.3.zip
+unzip telegram-worker-v0.3.zip
 cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh
@@ -80,13 +81,13 @@ chmod +x startcli.sh
 Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
 1. **Kaynak kanal seçimi**: Hesabınızdaki kanallar ve gruplar listelenir (`🔒 Korumalı` / `Açık` etiketiyle). Numara yazarak seçebilir veya metin yazarak hızlıca filtreleyebilirsiniz.
 2. **Hedef kanal seçimi**: Videoların kopyalanacağı, gönderim yetkinizin bulunduğu kanallar veya **Kayıtlı Mesajlar** listelenir.
-3. **Kopyalama modu ve açıklama (caption)**:
+3. **Kopyalama modu, açıklama (caption) ve blur/spoiler ayarı**:
    - `Geçmiş + Yeni`, `Sadece Yeni` veya `Sadece Geçmiş` modunu seçin.
-   - Orijinal video açıklamasının (caption) korunup korunmayacağını belirleyin.
+   - Orijinal video açıklamasının (caption) korunup korunmayacağını ve blurlu (`spoiler`) videolardaki bulanıklığın kaldırılıp kaldırılmayacağını belirleyin.
 4. Onayladığınız anda worker arka planda çalışmaya başlar.
 
 ### 3. Workerları Görüntüleme, Duraklatma ve Silme
-- **`[2] Workerları görüntüle & yönet`**: Tüm workerların durumunu, aktarılan/hatalı video sayısını ve anlık yüzde ilerlemesini gösterir. Aynı ekrandan `r` ile yenileyebilir, `p` ile worker duraklatıp devam ettirebilir, `l` ile worker loglarını inceleyebilirsiniz.
+- **`[2] Workerları görüntüle & yönet`**: Tüm workerların durumunu, aktarılan/hatalı video sayısını ve anlık yüzde ilerlemesini gösterir. Aynı ekrandan `r` ile yenileyebilir, `p` ile worker duraklatıp devam ettirebilir, `a` ile worker adını durdurmadan değiştirebilir, `l` ile worker loglarını inceleyebilirsiniz.
 - **`[3] Worker sil`**: İstediğiniz worker’ı ID’sini girerek anında durdurup silebilirsiniz.
 - **`[4] Logları görüntüle`**: Sistem ve aktarım loglarını renkli tablo olarak izlersiniz.
 

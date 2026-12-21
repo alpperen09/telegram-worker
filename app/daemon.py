@@ -317,6 +317,7 @@ class WorkerDaemon:
                         dst_entity,
                         source_protected=bool(current["source_protected"]),
                         keep_caption=bool(current["keep_caption"]),
+                        strip_spoiler=bool(current.get("strip_spoiler", 0)),
                         progress_cb=on_progress,
                         log_cb=on_log,
                     )
@@ -398,9 +399,10 @@ class WorkerDaemon:
             rt.phase = "error"
             self.store.record_failure(worker_id, str(exc))
             self._log("ERROR", f"Worker beklenmeyen hata: {exc}", worker_id)
+            latest = self.store.get_worker(worker_id) or worker
             self._notify_async(
                 f"🔴 <b>Worker #{worker_id} Durdu (Beklenmeyen Hata)</b>\n"
-                f"<b>{_esc(worker['name'])}</b>\n"
+                f"<b>{_esc(latest['name'])}</b>\n"
                 f"<code>{_esc(exc)}</code>"
             )
 
@@ -517,6 +519,7 @@ class WorkerDaemon:
         target_username: str,
         mode: str = "both",
         keep_caption: bool = True,
+        strip_spoiler: bool = False,
     ) -> dict[str, Any]:
         worker = self.store.create_worker(
             name=name,
@@ -529,6 +532,7 @@ class WorkerDaemon:
             target_username=target_username,
             mode=mode,
             keep_caption=keep_caption,
+            strip_spoiler=strip_spoiler,
         )
         self._start_worker(worker)
         return worker
@@ -545,6 +549,18 @@ class WorkerDaemon:
             self._start_worker(updated)
         else:
             await self._stop_worker(worker_id)
+        return updated
+
+    def rename_worker_by_id(self, worker_id: int, new_name: str) -> dict[str, Any] | None:
+        existing = self.store.get_worker(worker_id)
+        if not existing:
+            return None
+        clean = new_name.strip()
+        if not clean:
+            return None
+        updated = self.store.rename_worker(worker_id, clean)
+        if updated and updated["name"] != existing["name"]:
+            self._log("INFO", f"Worker adı değiştirildi: '{existing['name']}' → '{updated['name']}'", worker_id)
         return updated
 
     async def delete_worker_by_id(self, worker_id: int) -> bool:
@@ -735,6 +751,7 @@ class WorkerDaemon:
             target_username=str(body.get("target_username", "")),
             mode=str(body.get("mode", "both")),
             keep_caption=bool(body.get("keep_caption", True)),
+            strip_spoiler=bool(body.get("strip_spoiler", False)),
         )
         return web.json_response({"ok": True, "worker": worker})
 
@@ -743,6 +760,17 @@ class WorkerDaemon:
         updated = await self.toggle_worker_by_id(wid)
         if not updated:
             return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+        return web.json_response({"ok": True, "worker": updated})
+
+    async def handle_rename_worker(self, request: web.Request) -> web.Response:
+        wid = int(request.match_info["id"])
+        body = await request.json()
+        new_name = str(body.get("name", "")).strip()
+        if not new_name:
+            return web.json_response({"ok": False, "error": "Yeni worker adı boş olamaz."}, status=400)
+        if not self.store.get_worker(wid):
+            return web.json_response({"ok": False, "error": "Worker bulunamadı."}, status=404)
+        updated = self.rename_worker_by_id(wid, new_name)
         return web.json_response({"ok": True, "worker": updated})
 
     async def handle_delete_worker(self, request: web.Request) -> web.Response:
@@ -774,6 +802,7 @@ class WorkerDaemon:
                 web.get("/workers", self.handle_list_workers),
                 web.post("/workers", self.handle_create_worker),
                 web.post("/workers/{id:\\d+}/toggle", self.handle_toggle_worker),
+                web.post("/workers/{id:\\d+}/rename", self.handle_rename_worker),
                 web.delete("/workers/{id:\\d+}", self.handle_delete_worker),
                 web.get("/logs", self.handle_logs),
             ]

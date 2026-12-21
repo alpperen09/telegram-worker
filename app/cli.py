@@ -1,19 +1,31 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import select
 import sys
-from typing import Any
+import time
+from typing import Any, Awaitable, Callable
 
 import aiohttp
 from rich import box
-from rich.align import Align
-from rich.console import Console
+from rich.console import Console, Group
+from rich.live import Live
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
 from rich.text import Text
 
+try:
+    import termios
+    import tty
+except ImportError:  # Windows non-POSIX fallback
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
+
 from .config import SOCK_PATH
+
+LIVE_REFRESH_SEC = 2.0
 
 console = Console()
 
@@ -77,8 +89,7 @@ def pause_enter(msg: str = "Devam etmek için Enter'a basın") -> None:
     Prompt.ask(f"[dim]{msg}[/dim]", default="", show_default=False)
 
 
-def render_header(status: dict[str, Any]) -> None:
-    console.clear()
+def build_header_panel(status: dict[str, Any]) -> Panel:
     acc = status.get("account")
     if status.get("authorized") and acc:
         uname = f"@{acc['username']}" if acc.get("username") else acc.get("phone", "")
@@ -108,22 +119,228 @@ def render_header(status: dict[str, Any]) -> None:
     ]
 
     transfers = status.get("active_transfers") or []
-    if transfers:
-        t = transfers[0]
+    for t in transfers:
         body_lines.append(
             f"[bold magenta]⬆ Aktif Aktarım:[/bold magenta] [white]W#{t['worker_id']}[/white] · "
             f"{t.get('current_file', '')} · [bold]{t.get('progress_pct', 0)}%[/bold] "
             f"[dim]({format_bytes(t.get('done_bytes', 0))} / {format_bytes(t.get('total_bytes', 0))})[/dim]"
         )
 
-    console.print(
-        Panel(
-            "\n".join(body_lines),
-            border_style="bright_blue",
-            box=box.ROUNDED,
-            padding=(1, 2),
-        )
+    return Panel(
+        "\n".join(body_lines),
+        border_style="bright_blue",
+        box=box.ROUNDED,
+        padding=(1, 2),
     )
+
+
+def render_header(status: dict[str, Any]) -> None:
+    console.clear()
+    console.print(build_header_panel(status))
+
+
+def build_main_menu_panel() -> Panel:
+    menu = Text()
+    menu.append("  [1] ", style="bold yellow")
+    menu.append("Yeni worker ekle\n", style="bold white")
+    menu.append("  [2] ", style="bold yellow")
+    menu.append("Workerları görüntüle & yönet\n", style="bold white")
+    menu.append("  [3] ", style="bold yellow")
+    menu.append("Worker sil\n", style="bold white")
+    menu.append("  [4] ", style="bold yellow")
+    menu.append("Logları görüntüle\n", style="bold white")
+    menu.append("  [5] ", style="bold yellow")
+    menu.append("Telegram hesap / API ayarları\n", style="bold white")
+    menu.append("  [6] ", style="bold yellow")
+    menu.append("Telegram yönetim botu ayarları\n", style="bold white")
+    menu.append("  [0] ", style="bold green")
+    menu.append("Güvenli çıkış (arka planda çalışmaya devam et)", style="green")
+    return Panel(menu, title="Ana Menü", border_style="cyan", box=box.ROUNDED, padding=(1, 1))
+
+
+def _status_snapshot(status: dict[str, Any]) -> Any:
+    bot = status.get("bot") or {}
+    transfers = tuple(
+        (
+            t.get("worker_id"),
+            t.get("current_file"),
+            t.get("progress_pct"),
+            t.get("done_bytes"),
+            t.get("total_bytes"),
+        )
+        for t in (status.get("active_transfers") or [])
+    )
+    return (
+        bool(status.get("authorized")),
+        status.get("enabled_count"),
+        status.get("worker_count"),
+        bool(bot.get("running")),
+        bot.get("username"),
+        transfers,
+    )
+
+
+def _workers_snapshot(workers: list[dict[str, Any]]) -> Any:
+    return tuple(
+        (
+            w.get("id"),
+            w.get("name"),
+            w.get("enabled"),
+            w.get("copied_count"),
+            w.get("failed_count"),
+            w.get("last_error"),
+            (w.get("runtime") or {}).get("phase"),
+            (w.get("runtime") or {}).get("progress_pct"),
+            (w.get("runtime") or {}).get("current_file"),
+        )
+        for w in workers
+    )
+
+
+async def live_prompt(
+    fetch: Callable[[], Awaitable[tuple[Any, Any, Any, bool]]],
+    prompt_markup: str,
+    *,
+    fallback_prompt: str,
+    choices: list[str] | None = None,
+    default: str = "",
+    show_default: bool = True,
+    interval: float = LIVE_REFRESH_SEC,
+) -> tuple[str, Any]:
+    """
+    Display a live Rich screen that refreshes every `interval` seconds while transfers
+    are active (or when daemon state changes) without interrupting keyboard input.
+    """
+    renderable, payload, snap, is_transferring = await fetch()
+
+    if termios is None or tty is None or not sys.stdin.isatty() or not sys.stdout.isatty():
+        console.clear()
+        console.print(renderable)
+        val = Prompt.ask(
+            fallback_prompt,
+            choices=choices,
+            default=default if (default != "" or not show_default) else ...,
+            show_default=show_default,
+        ).strip()
+        return val, payload
+
+    fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    loop = asyncio.get_running_loop()
+    key_queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    def on_stdin_ready() -> None:
+        try:
+            chunk = os.read(fd, 64)
+        except OSError:
+            chunk = b""
+        key_queue.put_nowait(chunk)
+
+    def compose(cur_renderable: Any, buf: str, err_msg: str) -> Group:
+        prompt_text = Text.from_markup(prompt_markup)
+        prompt_text.append(buf)
+        items: list[Any] = [cur_renderable]
+        if err_msg:
+            items.append(Text.from_markup(f"[red]{err_msg}[/red]"))
+        items.append(prompt_text)
+        return Group(*items)
+
+    def refresh_live(live: Live, cur_renderable: Any, buf: str, err_msg: str) -> None:
+        console.show_cursor(False)
+        live.update(compose(cur_renderable, buf, err_msg), refresh=True)
+        console.show_cursor(True)
+
+    buf = ""
+    err_msg = ""
+    was_transferring = is_transferring
+    last_poll = time.monotonic()
+
+    console.clear()
+    tty.setcbreak(fd)
+    loop.add_reader(fd, on_stdin_ready)
+    try:
+        with Live(
+            compose(renderable, buf, err_msg),
+            console=console,
+            auto_refresh=False,
+            vertical_overflow="visible",
+        ) as live:
+            console.show_cursor(True)
+            while True:
+                remaining = max(0.05, interval - (time.monotonic() - last_poll))
+                try:
+                    raw = await asyncio.wait_for(key_queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    last_poll = time.monotonic()
+                    try:
+                        new_renderable, new_payload, new_snap, new_transferring = await fetch()
+                    except Exception:
+                        continue
+                    if new_transferring or was_transferring or new_snap != snap:
+                        renderable = new_renderable
+                        payload = new_payload
+                        snap = new_snap
+                        was_transferring = new_transferring
+                        refresh_live(live, renderable, buf, err_msg)
+                    continue
+
+                if raw == b"":
+                    raise EOFError
+
+                # Process bytes received from stdin.
+                i = 0
+                submitted: str | None = None
+                while i < len(raw):
+                    b = raw[i]
+                    if b == 3:  # Ctrl+C
+                        raise KeyboardInterrupt
+                    if b == 4:  # Ctrl+D
+                        raise EOFError
+                    if b in (10, 13):  # Enter
+                        candidate = buf.strip() or default
+                        if choices is not None and candidate not in choices:
+                            err_msg = f"Lütfen şu seçeneklerden birini girin: {', '.join(choices)}"
+                            buf = ""
+                        else:
+                            submitted = candidate
+                            break
+                        i += 1
+                    elif b in (8, 127):  # Backspace
+                        buf = buf[:-1]
+                        err_msg = ""
+                        i += 1
+                    elif b == 27:  # Escape / arrow key sequence
+                        # Skip rest of CSI/SS3 escape sequence in buffer or drain quickly.
+                        i += 1
+                        if i < len(raw) and raw[i] in (ord("["), ord("O")):
+                            i += 1
+                            while i < len(raw) and not (64 <= raw[i] <= 126):
+                                i += 1
+                            if i < len(raw):
+                                i += 1
+                        else:
+                            while select.select([fd], [], [], 0.01)[0]:
+                                _ = os.read(fd, 32)
+                    else:
+                        # Decode printable UTF-8 character(s).
+                        j = i + 1
+                        while j < len(raw) and raw[j] >= 32 and raw[j] != 127:
+                            j += 1
+                        text_chunk = raw[i:j].decode("utf-8", errors="ignore")
+                        if text_chunk:
+                            buf += text_chunk
+                            err_msg = ""
+                        i = j
+
+                if submitted is not None:
+                    live.update(compose(renderable, submitted, ""), refresh=True)
+                    return submitted, payload
+
+                refresh_live(live, renderable, buf, err_msg)
+    finally:
+        console.show_cursor(True)
+        loop.remove_reader(fd)
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
 
 
 async def run_setup_wizard(api: DaemonAPI, status: dict[str, Any]) -> bool:
@@ -334,6 +551,8 @@ def pick_channel(
     *,
     title: str,
     subtitle: str,
+    step_header: str = "",
+    context_line: str = "",
     writable_only: bool = False,
     exclude_id: int | None = None,
 ) -> dict[str, Any] | None:
@@ -349,7 +568,17 @@ def pick_channel(
 
     filtered = pool
     query = ""
+    notice = ""
     while True:
+        console.clear()
+        if step_header:
+            console.rule(step_header)
+        if context_line:
+            console.print(context_line)
+        if notice:
+            console.print(notice)
+            notice = ""
+
         table = Table(
             title=f"{title}" + (f" [dim](filtre: '{query}')[/dim]" if query else ""),
             caption=subtitle,
@@ -400,7 +629,7 @@ def pick_channel(
             num = int(choice)
             if 1 <= num <= len(shown):
                 return shown[num - 1]
-            console.print("[red]Geçersiz numara.[/red]")
+            notice = "[red]Geçersiz numara.[/red]"
             continue
 
         query = choice.lower()
@@ -412,7 +641,7 @@ def pick_channel(
             or query in str(ch["id"])
         ]
         if not matches:
-            console.print(f"[yellow]'{choice}' için eşleşen kanal bulunamadı.[/yellow]")
+            notice = f"[yellow]'{choice}' için eşleşen kanal bulunamadı.[/yellow]"
             query = ""
             filtered = pool
         else:
@@ -429,27 +658,29 @@ async def action_add_worker(api: DaemonAPI) -> None:
         return
 
     channels = res.get("channels") or []
-    console.rule("[bold cyan]Adım 1/3 · Kaynak Kanal Seçimi[/bold cyan]")
     source = pick_channel(
         channels,
         title="Kaynak Kanallar (Videoların Alınacağı Kanal)",
         subtitle="Korumalı kanallardaki videolar sıfır-disk RAM akışıyla aktarılır.",
+        step_header="[bold cyan]Adım 1/3 · Kaynak Kanal Seçimi[/bold cyan]",
         writable_only=False,
     )
     if not source:
         return
 
-    console.rule("[bold cyan]Adım 2/3 · Hedef Kanal Seçimi[/bold cyan]")
     target = pick_channel(
         channels,
         title="Hedef Kanallar (Videoların Kopyalanacağı Kanal)",
         subtitle="Yalnızca gönderim yetkiniz olan kanallar ve Kayıtlı Mesajlar listelenir.",
+        step_header="[bold cyan]Adım 2/3 · Hedef Kanal Seçimi[/bold cyan]",
+        context_line=f"[dim]Seçilen kaynak:[/dim] [bold white]{source['title']}[/bold white]",
         writable_only=True,
         exclude_id=source["id"],
     )
     if not target:
         return
 
+    console.clear()
     console.rule("[bold cyan]Adım 3/3 · Worker Seçenekleri[/bold cyan]")
     console.print(
         "  [bold yellow]1[/bold yellow] · Geçmiş videolar + yeni gelenler [dim](önerilen)[/dim]\n"
@@ -459,6 +690,7 @@ async def action_add_worker(api: DaemonAPI) -> None:
     mode_choice = Prompt.ask("[cyan]Kopyalama modu[/cyan]", choices=["1", "2", "3"], default="1")
     mode = {"1": "both", "2": "live", "3": "history"}[mode_choice]
     keep_caption = Confirm.ask("[cyan]Orijinal video açıklaması (caption) korunsun mu?[/cyan]", default=True)
+    strip_spoiler = Confirm.ask("[cyan]Blurlu (spoiler) videolardaki bulanıklık kaldırılsın mı?[/cyan]", default=True)
     default_name = f"{source['title']} → {target['title']}"
     name = Prompt.ask("[cyan]Worker adı[/cyan]", default=default_name).strip() or default_name
 
@@ -474,6 +706,7 @@ async def action_add_worker(api: DaemonAPI) -> None:
             f"[bold]Hedef Kanal:[/bold] {target['title']} [dim]({target['id']})[/dim]\n"
             f"[bold]Mod:[/bold] {MODE_LABELS[mode]}\n"
             f"[bold]Açıklama (Caption):[/bold] {'Korunacak' if keep_caption else 'Kaldırılacak'}\n"
+            f"[bold]Blur / Spoiler:[/bold] {'Kaldırılacak' if strip_spoiler else 'Korunacak'}\n"
             f"[bold]Aktarım Yöntemi:[/bold] [cyan]{method_note}[/cyan]",
             title="Özet Onay",
             border_style="green",
@@ -500,6 +733,7 @@ async def action_add_worker(api: DaemonAPI) -> None:
                 "target_username": target.get("username", ""),
                 "mode": mode,
                 "keep_caption": keep_caption,
+                "strip_spoiler": strip_spoiler,
             },
         )
     if created.get("ok"):
@@ -538,12 +772,17 @@ def build_workers_table(workers: list[dict[str, Any]]) -> Table:
 
         lock = "🔒 " if w.get("source_protected") else ""
         route = f"{lock}{w['source_title']}\n[dim]↳ {w['target_title']}[/dim]"
-        cap = "" if w.get("keep_caption") else "\n[dim](açıklamasız)[/dim]"
+        tags: list[str] = []
+        if not w.get("keep_caption"):
+            tags.append("açıklamasız")
+        if w.get("strip_spoiler"):
+            tags.append("blursuz")
+        tag_str = f"\n[dim]({', '.join(tags)})[/dim]" if tags else ""
         table.add_row(
             str(w["id"]),
             w["name"],
             route,
-            MODE_LABELS.get(w["mode"], w["mode"]) + cap,
+            MODE_LABELS.get(w["mode"], w["mode"]) + tag_str,
             badge,
             str(w.get("copied_count", 0)),
             str(w.get("failed_count", 0)),
@@ -552,24 +791,43 @@ def build_workers_table(workers: list[dict[str, Any]]) -> Table:
 
 
 async def action_view_workers(api: DaemonAPI) -> None:
+    footer_markup = (
+        "[dim]Seçenekler:[/dim]  "
+        "[bold yellow]r[/bold yellow] Yenile   "
+        "[bold yellow]p[/bold yellow] Duraklat/Devam   "
+        "[bold yellow]a[/bold yellow] Ad değiştir   "
+        "[bold yellow]l[/bold yellow] Worker logları   "
+        "[bold yellow]Enter[/bold yellow] Ana menü"
+    )
+
+    async def fetch_workers() -> tuple[Any, list[dict[str, Any]], Any, bool]:
+        res = await api.request("GET", "/workers")
+        ws = res.get("workers") or []
+        transferring = any(
+            (w.get("runtime") or {}).get("phase") in ("copying", "history", "starting")
+            for w in ws
+        )
+        screen = Group(build_workers_table(ws), Text.from_markup(footer_markup))
+        return screen, ws, _workers_snapshot(ws), transferring
+
     while True:
         res = await api.request("GET", "/workers")
         workers = res.get("workers") or []
-        console.clear()
         if not workers:
+            console.clear()
             console.print(Panel("[dim]Henüz kayıtlı worker yok. Ana menüden yeni worker ekleyebilirsiniz.[/dim]", border_style="blue"))
             pause_enter()
             return
 
-        console.print(build_workers_table(workers))
-        console.print(
-            "[dim]Seçenekler:[/dim]  "
-            "[bold yellow]r[/bold yellow] Yenile   "
-            "[bold yellow]p[/bold yellow] Duraklat/Devam   "
-            "[bold yellow]l[/bold yellow] Worker logları   "
-            "[bold yellow]Enter[/bold yellow] Ana menü"
+        cmd_raw, workers = await live_prompt(
+            fetch_workers,
+            "[cyan]İşlem[/cyan]: ",
+            fallback_prompt="[cyan]İşlem[/cyan]",
+            default="",
+            show_default=False,
+            interval=LIVE_REFRESH_SEC,
         )
-        cmd = Prompt.ask("[cyan]İşlem[/cyan]", default="", show_default=False).strip().lower()
+        cmd = cmd_raw.lower()
         if cmd == "":
             return
         if cmd == "r":
@@ -583,6 +841,25 @@ async def action_view_workers(api: DaemonAPI) -> None:
                     console.print(f"[green]✓ Worker #{wid} {state}.[/green]")
                 else:
                     console.print(f"[red]Hata:[/red] {toggled.get('error', 'İşlem başarısız.')}")
+                await asyncio.sleep(0.8)
+            continue
+        if cmd in ("a", "n"):
+            wid = Prompt.ask("[cyan]Adı değiştirilecek Worker ID[/cyan]").strip()
+            if wid.isdigit():
+                target = next((w for w in workers if int(w["id"]) == int(wid)), None)
+                if not target:
+                    console.print("[red]Bu ID ile worker bulunamadı.[/red]")
+                    await asyncio.sleep(0.8)
+                    continue
+                console.print(f"[dim]Mevcut ad:[/dim] [white]{target['name']}[/white]")
+                new_name = Prompt.ask("[cyan]Yeni worker adı (iptal için boş bırakın)[/cyan]", default="", show_default=False).strip()
+                if not new_name:
+                    continue
+                renamed = await api.request("POST", f"/workers/{wid}/rename", {"name": new_name})
+                if renamed.get("ok"):
+                    console.print(f"[green]✓ Worker #{wid} adı güncellendi: {renamed['worker']['name']}[/green]")
+                else:
+                    console.print(f"[red]Hata:[/red] {renamed.get('error', 'İşlem başarısız.')}")
                 await asyncio.sleep(0.8)
             continue
         if cmd == "l":
@@ -704,35 +981,34 @@ async def run_cli() -> None:
         sys.exit(1)
 
     async with DaemonAPI() as api:
+        menu_panel = build_main_menu_panel()
+
+        async def fetch_main_menu() -> tuple[Any, dict[str, Any], Any, bool]:
+            st = await api.request("GET", "/status")
+            transferring = bool(st.get("active_transfers"))
+            screen = Group(build_header_panel(st), menu_panel)
+            return screen, st, _status_snapshot(st), transferring
+
         while True:
             status = await api.request("GET", "/status")
-            render_header(status)
 
             if not status.get("authorized"):
+                render_header(status)
                 ok = await run_setup_wizard(api, status)
                 if not ok:
                     print_safe_exit()
                     return
                 continue
 
-            menu = Text()
-            menu.append("  [1] ", style="bold yellow")
-            menu.append("Yeni worker ekle\n", style="bold white")
-            menu.append("  [2] ", style="bold yellow")
-            menu.append("Workerları görüntüle & yönet\n", style="bold white")
-            menu.append("  [3] ", style="bold yellow")
-            menu.append("Worker sil\n", style="bold white")
-            menu.append("  [4] ", style="bold yellow")
-            menu.append("Logları görüntüle\n", style="bold white")
-            menu.append("  [5] ", style="bold yellow")
-            menu.append("Telegram hesap / API ayarları\n", style="bold white")
-            menu.append("  [6] ", style="bold yellow")
-            menu.append("Telegram yönetim botu ayarları\n", style="bold white")
-            menu.append("  [0] ", style="bold green")
-            menu.append("Güvenli çıkış (arka planda çalışmaya devam et)", style="green")
-
-            console.print(Panel(menu, title="Ana Menü", border_style="cyan", box=box.ROUNDED, padding=(1, 1)))
-            choice = Prompt.ask("[bold cyan]Seçiminiz[/bold cyan]", choices=["0", "1", "2", "3", "4", "5", "6"], default="2")
+            choice, status = await live_prompt(
+                fetch_main_menu,
+                "[bold cyan]Seçiminiz[/bold cyan] [magenta][0/1/2/3/4/5/6][/magenta] [cyan](2)[/cyan]: ",
+                fallback_prompt="[bold cyan]Seçiminiz[/bold cyan]",
+                choices=["0", "1", "2", "3", "4", "5", "6"],
+                default="2",
+                show_default=True,
+                interval=LIVE_REFRESH_SEC,
+            )
 
             if choice == "1":
                 await action_add_worker(api)

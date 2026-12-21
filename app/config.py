@@ -49,6 +49,7 @@ class StateStore:
                 target_username TEXT NOT NULL DEFAULT '',
                 mode TEXT NOT NULL DEFAULT 'both',
                 keep_caption INTEGER NOT NULL DEFAULT 1,
+                strip_spoiler INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_msg_id INTEGER NOT NULL DEFAULT 0,
                 history_done INTEGER NOT NULL DEFAULT 0,
@@ -76,6 +77,9 @@ class StateStore:
             );
             """
         )
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(workers)").fetchall()}
+        if "strip_spoiler" not in cols:
+            self._conn.execute("ALTER TABLE workers ADD COLUMN strip_spoiler INTEGER NOT NULL DEFAULT 0")
         self._conn.commit()
 
     def close(self) -> None:
@@ -165,6 +169,7 @@ class StateStore:
         target_username: str,
         mode: str = "both",
         keep_caption: bool = True,
+        strip_spoiler: bool = False,
     ) -> dict[str, Any]:
         mode = mode if mode in ("both", "live", "history") else "both"
         history_done = 1 if mode == "live" else 0
@@ -173,8 +178,8 @@ class StateStore:
             INSERT INTO workers (
                 name, source_id, source_title, source_username, source_protected,
                 target_id, target_title, target_username, mode, keep_caption,
-                enabled, last_msg_id, history_done, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+                strip_spoiler, enabled, last_msg_id, history_done, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
             """,
             (
                 name.strip() or f"{source_title} → {target_title}",
@@ -187,6 +192,7 @@ class StateStore:
                 target_username or "",
                 mode,
                 1 if keep_caption else 0,
+                1 if strip_spoiler else 0,
                 history_done,
                 utc_now(),
             ),
@@ -201,6 +207,17 @@ class StateStore:
         )
         self._conn.commit()
         return self.get_worker(worker_id)
+
+    def rename_worker(self, worker_id: int, new_name: str) -> dict[str, Any] | None:
+        clean = new_name.strip()[:120]
+        if not clean:
+            return None
+        cur = self._conn.execute(
+            "UPDATE workers SET name = ? WHERE id = ?",
+            (clean, worker_id),
+        )
+        self._conn.commit()
+        return self.get_worker(worker_id) if cur.rowcount > 0 else None
 
     def delete_worker(self, worker_id: int) -> bool:
         cur = self._conn.execute("DELETE FROM workers WHERE id = ?", (worker_id,))

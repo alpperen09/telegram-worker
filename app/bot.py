@@ -397,6 +397,10 @@ class ManagementBot:
             await self._render_caption_step(chat_id, message_id=mid)
         elif data.startswith("add:cap:"):
             self._wizard["keep_caption"] = data.split(":")[2] == "1"
+            self._wizard["step"] = "pick_spoiler"
+            await self._render_spoiler_step(chat_id, message_id=mid)
+        elif data.startswith("add:sp:"):
+            self._wizard["strip_spoiler"] = data.split(":")[2] == "1"
             self._wizard["step"] = "confirm"
             await self._render_confirm_step(chat_id, message_id=mid)
         elif data == "add:confirm":
@@ -478,24 +482,76 @@ class ManagementBot:
             )
             return
 
-        lines = ["📋 <b>Worker Listesi</b>", ""]
+        active_count = sum(1 for w in workers if w.get("enabled"))
+        total_copied = sum(int(w.get("copied_count", 0)) for w in workers)
+        total_failed = sum(int(w.get("failed_count", 0)) for w in workers)
+
+        summary = f"<i>{active_count} aktif / {len(workers)} toplam · ✅ {total_copied} video</i>"
+        if total_failed:
+            summary += f"<i> · ❌ {total_failed} hata</i>"
+
+        header = f"📋 <b>Worker Listesi</b>\n{summary}"
+        cards: list[str] = []
         kb: list[list[dict[str, str]]] = []
+        status_dots = {
+            "starting": "🟡",
+            "history": "🔵",
+            "live": "🟢",
+            "copying": "⬆️",
+            "completed": "✅",
+            "paused": "⏸️",
+            "idle": "⚪",
+            "error": "🔴",
+        }
+
+        cur_len = len(header)
+        omitted = 0
         for w in workers:
             rt = w.get("runtime") or {}
             phase = rt.get("phase", "idle")
             badge = PHASE_ICONS.get(phase, phase)
+            dot = status_dots.get(phase, "⚙️")
             lock = "🔒 " if w.get("source_protected") else ""
-            prog = f" (%{rt.get('progress_pct', 0)})" if phase == "copying" else ""
-            lines.append(
-                f"<b>#{w['id']} · {_esc(w['name'])}</b>\n"
-                f"  {lock}{_esc(w['source_title'])} → {_esc(w['target_title'])}\n"
-                f"  {badge}{prog} · ✅ {w.get('copied_count', 0)} · ❌ {w.get('failed_count', 0)}"
-            )
-            kb.append([{"text": f"⚙️ #{w['id']} · {w['name'][:28]}", "callback_data": f"wview:{w['id']}"}])
+            prog = f" <b>%{rt.get('progress_pct', 0)}</b>" if phase == "copying" else ""
+            mode_lbl = MODE_LABELS.get(w.get("mode", ""), w.get("mode", ""))
+
+            default_route = f"{w['source_title']} → {w['target_title']}"
+            name_raw = (w.get("name") or "").strip()
+            card_lines: list[str] = []
+            if name_raw and name_raw != default_route:
+                card_lines.append(f"<b>#{w['id']} · {_esc(name_raw)}</b>")
+                card_lines.append(f"{lock}{_esc(w['source_title'])} → {_esc(w['target_title'])}")
+            else:
+                card_lines.append(f"<b>#{w['id']}</b> · {lock}<b>{_esc(w['source_title'])}</b> → <b>{_esc(w['target_title'])}</b>")
+
+            stats = f"✅ <b>{w.get('copied_count', 0)}</b>"
+            if int(w.get("failed_count", 0)) > 0:
+                stats += f" · ❌ <b>{w.get('failed_count', 0)}</b>"
+            card_lines.append(f"{badge}{prog} · {mode_lbl} · {stats}")
+
+            if phase == "error" and w.get("last_error"):
+                err_short = w["last_error"][:80] + ("…" if len(w["last_error"]) > 80 else "")
+                card_lines.append(f"<i>{_esc(err_short)}</i>")
+
+            card = "<blockquote>" + "\n".join(card_lines) + "</blockquote>"
+            if cur_len + len(card) + 2 <= 3850:
+                cards.append(card)
+                cur_len += len(card) + 2
+            else:
+                omitted += 1
+
+            btn_name = name_raw or default_route
+            if len(btn_name) > 26:
+                btn_name = btn_name[:25] + "…"
+            kb.append([{"text": f"{dot} #{w['id']} · {btn_name}", "callback_data": f"wview:{w['id']}"}])
+
+        parts = [header, *cards]
+        if omitted:
+            parts.append(f"<i>… ve {omitted} worker daha (aşağıdaki butonlardan seçin)</i>")
 
         kb.append([{"text": "➕ Yeni Worker", "callback_data": "add:start"}, {"text": "🔄 Yenile", "callback_data": "workers"}])
         kb.append([{"text": "🏠 Ana Menü", "callback_data": "menu"}])
-        await self._send_or_edit(chat_id, "\n".join(lines), kb, message_id=message_id)
+        await self._send_or_edit(chat_id, "\n\n".join(parts), kb, message_id=message_id)
 
     async def _show_worker_detail(self, chat_id: int, worker_id: int, *, message_id: int | None = None) -> None:
         workers = self.daemon.build_workers_payload()
@@ -513,6 +569,7 @@ class ManagementBot:
             f"<b>Hedef:</b> {_esc(w['target_title'])} (<code>{w['target_id']}</code>)",
             f"<b>Mod:</b> {MODE_LABELS.get(w['mode'], w['mode'])}",
             f"<b>Açıklama (Caption):</b> {'Korunuyor' if w.get('keep_caption') else 'Kaldırılıyor'}",
+            f"<b>Blur / Spoiler:</b> {'Kaldırılıyor' if w.get('strip_spoiler') else 'Korunuyor'}",
             f"<b>Durum:</b> {badge}",
             f"<b>Aktarılan / Hata:</b> ✅ {w.get('copied_count', 0)} / ❌ {w.get('failed_count', 0)}",
         ]
@@ -642,10 +699,10 @@ class ManagementBot:
         chunk = pool[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]
 
         if is_target:
-            header = f"➕ <b>Yeni Worker (2/4) · Hedef Kanal Seçimi</b>\nKaynak: <b>{_esc(source['title'])}</b>"
+            header = f"➕ <b>Yeni Worker (2/5) · Hedef Kanal Seçimi</b>\nKaynak: <b>{_esc(source['title'])}</b>"
             prefix = "add:dst:"
         else:
-            header = "➕ <b>Yeni Worker (1/4) · Kaynak Kanal Seçimi</b>"
+            header = "➕ <b>Yeni Worker (1/5) · Kaynak Kanal Seçimi</b>"
             prefix = "add:src:"
 
         sub = f"\n<i>Arama için kanal adı yazabilirsiniz. Filtre: '{_esc(query)}'</i>" if query else "\n<i>Arama yapmak için doğrudan mesaj yazabilirsiniz.</i>"
@@ -681,7 +738,7 @@ class ManagementBot:
         src = self._wizard["source"]
         dst = self._wizard["target"]
         text = (
-            "➕ <b>Yeni Worker (3/4) · Kopyalama Modu</b>\n\n"
+            "➕ <b>Yeni Worker (3/5) · Kopyalama Modu</b>\n\n"
             f"<b>Kaynak:</b> {'🔒 ' if src.get('protected') else ''}{_esc(src['title'])}\n"
             f"<b>Hedef:</b> {_esc(dst['title'])}\n\n"
             "Hangi videolar aktarılsın?"
@@ -696,7 +753,7 @@ class ManagementBot:
 
     async def _render_caption_step(self, chat_id: int, *, message_id: int | None = None) -> None:
         text = (
-            "➕ <b>Yeni Worker (4/4) · Video Açıklaması (Caption)</b>\n\n"
+            "➕ <b>Yeni Worker (4/5) · Video Açıklaması (Caption)</b>\n\n"
             "Orijinal video açıklamaları hedef kanala da eklensin mi?"
         )
         kb = [
@@ -708,11 +765,26 @@ class ManagementBot:
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
+    async def _render_spoiler_step(self, chat_id: int, *, message_id: int | None = None) -> None:
+        text = (
+            "➕ <b>Yeni Worker (5/5) · Blur / Spoiler Ayarı</b>\n\n"
+            "Blurlu (spoiler) videolardaki bulanıklık hedef kanala aktarılırken kaldırılsın mı?"
+        )
+        kb = [
+            [
+                {"text": "✨ Evet, Blur Kaldır", "callback_data": "add:sp:1"},
+                {"text": "🌫️ Hayır, Koru", "callback_data": "add:sp:0"},
+            ],
+            [{"text": "❌ İptal", "callback_data": "menu"}],
+        ]
+        await self._send_or_edit(chat_id, text, kb, message_id=message_id)
+
     async def _render_confirm_step(self, chat_id: int, *, message_id: int | None = None) -> None:
         src = self._wizard["source"]
         dst = self._wizard["target"]
         mode = self._wizard["mode"]
         keep = self._wizard["keep_caption"]
+        strip_sp = bool(self._wizard.get("strip_spoiler", True))
         method = "Sıfır-disk MTProto RAM akışı (korumalı)" if src.get("protected") else "Anında sunucu-içi / sıfır-disk yedek"
         text = (
             "✅ <b>Worker Özeti — Onay</b>\n\n"
@@ -720,6 +792,7 @@ class ManagementBot:
             f"<b>Hedef:</b> {_esc(dst['title'])}\n"
             f"<b>Mod:</b> {MODE_LABELS[mode]}\n"
             f"<b>Açıklama:</b> {'Korunacak' if keep else 'Kaldırılacak'}\n"
+            f"<b>Blur / Spoiler:</b> {'Kaldırılacak' if strip_sp else 'Korunacak'}\n"
             f"<b>Yöntem:</b> {method}"
         )
         kb = [
@@ -733,6 +806,7 @@ class ManagementBot:
         dst = self._wizard.get("target")
         mode = self._wizard.get("mode", "both")
         keep = bool(self._wizard.get("keep_caption", True))
+        strip_sp = bool(self._wizard.get("strip_spoiler", False))
         if not src or not dst:
             await self._show_main_menu(chat_id, message_id=message_id)
             return
@@ -747,6 +821,7 @@ class ManagementBot:
             target_username=dst.get("username", ""),
             mode=mode,
             keep_caption=keep,
+            strip_spoiler=strip_sp,
         )
         self._wizard.clear()
         await self._send_or_edit(
