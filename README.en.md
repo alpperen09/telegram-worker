@@ -38,6 +38,8 @@
 
 The service runs in the background with Docker Compose. Transfers continue when you close SSH. Manage workers from the terminal or the optional Telegram bot.
 
+**Sister project · [tgvdownloader](https://github.com/alpperen09/tgvdownloader/blob/main/README.en.md)** — Use this Chrome extension to select videos in Telegram Web, download them individually or in batches, or send them to your own channel.
+
 > [!IMPORTANT]
 > Only transfer content you have permission to access and share.
 

@@ -38,6 +38,8 @@
 
 Servis Docker Compose ile arka planda çalışır. SSH bağlantısını kapatsanız bile aktarımlar sürer. Worker’ları terminalden veya isteğe bağlı Telegram botundan yönetebilirsiniz.
 
+**Kardeş proje · [tgvdownloader](https://github.com/alpperen09/tgvdownloader)** — Telegram Web’de videoları kendiniz seçmek isterseniz bu Chrome uzantısıyla onları tek tek veya toplu olarak bilgisayarınıza indirebilir ya da kendi kanalınıza gönderebilirsiniz.
+
 > [!IMPORTANT]
 > Yalnızca erişim ve paylaşım izniniz olan içerikleri aktarın.
 
