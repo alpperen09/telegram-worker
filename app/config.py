@@ -308,7 +308,7 @@ class StateStore:
             (utc_now(), worker_id, level.upper(), message[:500]),
         )
         self._conn.execute(
-            "DELETE FROM logs WHERE id NOT IN (SELECT id FROM logs ORDER BY id DESC LIMIT 500)"
+            "DELETE FROM logs WHERE id < (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET 499)"
         )
         self._conn.commit()
 

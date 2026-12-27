@@ -211,10 +211,10 @@ class ManagementBot:
                     "getUpdates",
                     {
                         "offset": self._offset,
-                        "timeout": 25,
+                        "timeout": 50,
                         "allowed_updates": ["message", "callback_query"],
                     },
-                    timeout_sec=35,
+                    timeout_sec=65,
                 )
                 for upd in updates:
                     self._offset = max(self._offset, int(upd["update_id"]) + 1)

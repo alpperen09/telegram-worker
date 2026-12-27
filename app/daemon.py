@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import fcntl
+import gc
 import html
 import logging
 import os
@@ -29,6 +32,14 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
 log = logging.getLogger("tgworker.daemon")
+
+
+def _release_unused_memory() -> None:
+    # Telegram messages can form cycles. Return free heap pages to Linux after a burst.
+    gc.collect()
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim(0)
 
 
 def _esc(text: Any) -> str:
@@ -72,6 +83,8 @@ class WorkerDaemon:
         self._pending_hash: str = ""
         self._handler_attached: bool = False
         self._runtimes: dict[int, WorkerRuntime] = {}
+        self._listeners: dict[int, dict[int, WorkerRuntime]] = {}
+        self._cleanup_timer: asyncio.TimerHandle | None = None
         self._relay_sem = asyncio.Semaphore(2)
         self._setup_lock = asyncio.Lock()
         self._bot_lock = asyncio.Lock()
@@ -84,10 +97,21 @@ class WorkerDaemon:
     def _t(self, key: str, **kwargs: Any) -> str:
         return t(self.lang, key, **kwargs)
 
+    def _schedule_cleanup(self) -> None:
+        if self._cleanup_timer:
+            self._cleanup_timer.cancel()
+        self._cleanup_timer = asyncio.get_running_loop().call_later(15, self._cleanup_if_idle)
+
+    def _cleanup_if_idle(self) -> None:
+        self._cleanup_timer = None
+        if not any(rt.phase in ("copying", "history") for rt in self._runtimes.values()):
+            _release_unused_memory()
+
     def _log(self, level: str, message: str, worker_id: int | None = None) -> None:
         self.store.add_log(level, message, worker_id)
         prefix = f"[W#{worker_id}] " if worker_id is not None else ""
-        getattr(log, level.lower(), log.info)(f"{prefix}{message}")
+        emit = log.warning if level == "WARN" else getattr(log, level.lower(), log.info)
+        emit("%s%s", prefix, message)
 
     def _notify_async(self, text: str, *, throttle_key: str | None = None, throttle_sec: float = 0.0) -> None:
         if not self.bot or not self.bot.running:
@@ -193,7 +217,8 @@ class WorkerDaemon:
         self.authorized = True
         self.me = await self.client.get_me()
         try:
-            await self.client.get_dialogs(limit=200)
+            async for _ in self.client.iter_dialogs(limit=200):
+                pass  # Populate Telethon's entity cache without retaining all dialogs.
         except Exception:
             pass
         if not self._handler_attached:
@@ -202,6 +227,7 @@ class WorkerDaemon:
         acc = self._account_info() or {}
         self._log("INFO", self._t("log_session_opened", name=acc.get("name", ""), username=acc.get("username", "-")))
         await self._sync_workers()
+        self._schedule_cleanup()
         await self._start_bot_if_configured()
         if notify_startup and self.bot and self.bot.running:
             workers = self.store.list_workers()
@@ -211,17 +237,12 @@ class WorkerDaemon:
             )
 
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
-        msg = event.message
-        if not is_video_message(msg):
+        listeners = self._listeners.get(event.chat_id)
+        if not listeners or not is_video_message(event.message):
             return
-        chat_id = event.chat_id
-        if chat_id is None:
-            return
-        for worker_id, rt in list(self._runtimes.items()):
-            if rt.source_id == chat_id and rt.task and not rt.task.done():
-                worker = self.store.get_worker(worker_id)
-                if worker and worker["enabled"] and worker["mode"] in ("live", "both"):
-                    await rt.live_queue.put(msg)
+        for rt in listeners.values():
+            if rt.task and not rt.task.done():
+                rt.live_queue.put_nowait(event.message)
 
     async def _sync_workers(self) -> None:
         if not self.authorized or not self.client:
@@ -239,12 +260,20 @@ class WorkerDaemon:
         wid = int(worker["id"])
         rt = WorkerRuntime(worker_id=wid, source_id=int(worker["source_id"]), phase="starting")
         self._runtimes[wid] = rt
+        if worker["mode"] in ("live", "both"):
+            # Register before history starts, so incoming videos queue during the scan.
+            self._listeners.setdefault(rt.source_id, {})[wid] = rt
         rt.task = asyncio.create_task(self._run_worker(wid, rt), name=f"worker-{wid}")
 
     async def _stop_worker(self, worker_id: int) -> None:
         rt = self._runtimes.pop(worker_id, None)
         if not rt:
             return
+        listeners = self._listeners.get(rt.source_id)
+        if listeners:
+            listeners.pop(worker_id, None)
+            if not listeners:
+                del self._listeners[rt.source_id]
         rt.phase = "paused"
         if rt.task and not rt.task.done():
             rt.task.cancel()
@@ -278,7 +307,8 @@ class WorkerDaemon:
             dst_entity = await self.client.get_input_entity(int(worker["target_id"]))
         except Exception:
             try:
-                await self.client.get_dialogs(limit=300)
+                async for _ in self.client.iter_dialogs(limit=300):
+                    pass
                 src_entity = await self.client.get_input_entity(int(worker["source_id"]))
                 dst_entity = await self.client.get_input_entity(int(worker["target_id"]))
             except Exception as exc:
@@ -368,6 +398,7 @@ class WorkerDaemon:
                     rt.current_file = ""
                     rt.done_bytes = 0
                     rt.total_bytes = 0
+                    self._schedule_cleanup()
 
         try:
             worker = self.store.get_worker(worker_id)
@@ -386,6 +417,7 @@ class WorkerDaemon:
                     await process_video(msg, is_history=True)
                     rt.phase = "history"
                 self.store.mark_history_done(worker_id)
+                self._schedule_cleanup()
                 updated = self.store.get_worker(worker_id) or worker
                 self._log("INFO", self._t("log_history_done"), worker_id)
                 self._notify_async(
@@ -407,6 +439,7 @@ class WorkerDaemon:
             rt.phase = "live"
             self._log("INFO", self._t("log_live_listening"), worker_id)
             while True:
+                msg = None  # Drop the previous message before blocking on the queue.
                 msg = await rt.live_queue.get()
                 try:
                     await process_video(msg, is_history=False)
@@ -525,6 +558,7 @@ class WorkerDaemon:
                         "can_post": can_post,
                     }
                 )
+        self._schedule_cleanup()
         return items
 
     def create_and_start_worker(
@@ -865,6 +899,8 @@ class WorkerDaemon:
             log.info("tgworker daemon shutting down...")
             await self._stop_bot()
             await self._stop_all_workers()
+            if self._cleanup_timer:
+                self._cleanup_timer.cancel()
             if self.client:
                 await self.client.disconnect()
             await runner.cleanup()
@@ -877,7 +913,18 @@ class WorkerDaemon:
 
 
 def main() -> None:
-    asyncio.run(WorkerDaemon().run())
+    os.umask(0o077)
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    # Lock before opening SQLite or unlinking an existing control socket.
+    fd = os.open(DATA_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another tgworker daemon owns this data directory.") from None
+        asyncio.run(WorkerDaemon().run())
+    finally:
+        os.close(fd)
 
 
 if __name__ == "__main__":

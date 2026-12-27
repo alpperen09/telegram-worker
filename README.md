@@ -68,6 +68,24 @@ chmod +x startcli.sh
 
 ---
 
+### Ubuntu / EC2 üzerinde mevcut kurulumu güncelleme
+
+Python 3.12 ve Telethon oturum biçimi korunur. Compose, sunucudaki `./data` dizinini doğrudan bağlar. Aynı dizini kullanan ikinci bir güncel daemon, oturumu açmadan çıkar. Önceki sürümlerde bu kilit bulunmadığından geçişte eski servisi mutlaka durdurun.
+
+1. Yeni kaynak kodunu ayrı bir dizinde hazırlayın. İmajı önceden `docker build -t tgworker-upgrade:local .` ile derleyin. `data` dizinini imaja veya Git'e eklemeyin.
+2. Eski kurulumda aktif aktarım olmadığını kontrol edin. `docker compose stop -t 60 tgworker` çalıştırın ve `docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' tgworker` çıktısının `exited 0` olduğunu doğrulayın.
+3. Yeni servis kapalıyken eski kodu ve tüm `data` dizinini yalnızca sizin erişebildiğiniz ayrı bir dizine yedekleyin. SQLite yardımcı dosyalarını da saklayın. Telegram oturum dosyası ve bot bilgileri gizlidir.
+4. Eski dizinde yalnızca uygulama ve kurulum dosyalarını güncelleyin. `data` yerinde kalsın. `docker compose up -d --build` çalıştırın. `./startcli.sh` üzerinden hesabı, worker durumlarını ve kopya sayılarını kontrol edin. Kurulum ekranı beklenmedik şekilde açılırsa oturumu sıfırlamadan önce veri bağlantısını kontrol edin.
+
+**Boşta kaynak kullanımı** — Worker'lar yeni mesaj beklerken kuyrukta uyur. Yönetim botu Telegram'dan tek istekte 50 saniyeye kadar yanıt bekler. Komut geldiğinde bekleme hemen sona erer. Başlangıç, kanal listeleme ve aktarım sonrasında 15 saniyelik sakin dönemde kullanılmayan bellek bir kez temizlenir. Sürekli çalışan bir temizlik döngüsü yoktur.
+
+Testleri sahte Telegram istemcisi ve geçici veritabanıyla çalıştırmak için proje dizininde şu komutları kullanın.
+
+```bash
+docker build -t tgworker-test:local .
+docker run --rm --network none -v "$PWD/tests:/tests:ro" tgworker-test:local python -m unittest discover -s /tests -v
+```
+
 ## Kullanım
 
 ### 1. İlk Kurulum (Yalnızca İlk Seferde)
