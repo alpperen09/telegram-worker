@@ -1,161 +1,240 @@
-# telegram-worker
+<div align="center">
 
-Telegram kanallarındaki videoları **cihaz diskine geçici dosya kaydetmeden** doğrudan kendi Telegram kanalınıza kopyalayan, Linux sunucular için **Docker Compose** tabanlı 7/24 çalışan terminal aracı ve opsiyonel **Telegram yönetim botu**.
+![Telegram Worker](https://img.shields.io/badge/TELEGRAM_WORKER-229ED9?style=for-the-badge&logo=telegram&logoColor=white)
+![Platform](https://img.shields.io/badge/Linux-Docker_Compose-0078D7?style=for-the-badge&logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/LICENSE-GPLv3-2EA043?style=for-the-badge&logo=github&logoColor=white)
+![Tests](https://img.shields.io/badge/TESTS-7_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/PYTHON-3.12-F97316?style=for-the-badge&logo=python&logoColor=white)
 
-> **Paylaşım, iletme ve indirmenin yasak olduğu (içerik korumalı / `noforwards`) kanallarda da sorunsuz çalışır.**  
-> Korumalı kanallardaki videoları bilgisayarınıza veya sunucu diskine indirmeden, yalnızca RAM üzerinden **512 KiB**’lık parçalar halinde doğrudan hedef kanalınıza aktarır. Korumasız kanallarda ise sıfır trafikle anında sunucu-içi kopyalama yapar.
+<h3>Telegram Worker • Telegram kanallarında video arşivleme ve canlı aktarım</h3>
+
+<p>
+  <a href="#özellikler">Özellikler</a> •
+  <a href="#arayüz-galerisi">Arayüz Galerisi</a> •
+  <a href="#kurulum">Kurulum</a> •
+  <a href="#kısayollar">Kısayollar</a> •
+  <a href="#yönetim-botu">Yönetim Botu</a> •
+  <a href="#sık-sorulan-sorular">Sık Sorulan Sorular</a> •
+  <a href="#güncelleme">Güncelleme</a> •
+  <a href="https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip">İndir</a>
+</p>
+
+<p>
+  <strong>Türkçe</strong> &nbsp;|&nbsp; <a href="./README.en.md">English</a>
+</p>
+
+<br>
+
+<img src="docs/screenshots/tr/menu.svg" alt="Telegram Worker ana menüsü" width="620">
+
+</div>
 
 ---
 
-## Öne Çıkan Özellikler
+## Nedir?
 
-- **Paylaşım ve indirme yasaklı kanallarda tam destek**: İçerik koruması (`noforwards`) açık olan kanallardaki videoları orijinal çözünürlüğü, süresi, kapak görüntüsü (thumbnail) ve açıklamasıyla (caption) birlikte hedef kanalınıza kopyalar.
-- **Sıfır-disk 4×4 paralel boru hattı mimarisi**: Korumalı kanallarda dahi diske geçici video dosyası yazmaz; 4 paralel indirme + 4 paralel 512 KiB yükleme boru hattıyla yüksek aktarım hızı sunarken 500 MB–4 GB büyüklüğündeki videolarda bile yalnızca **~4.6 MB sabit RAM** tüketir ve her aktarımın `MB/sn` hızını loglar.
-- **7/24 arka planda çalışma (Docker Compose)**: Terminal uygulamasından **Güvenli çıkış** yaptığınızda veya SSH bağlantınız koptuğunda tüm aktif workerlar arka planda çalışmaya devam eder.
-- **Opsiyonel Telegram Yönetim Botu & Hata Bildirimleri**:
-  - İlk kurulumda veya sonradan **`[6] Telegram yönetim botu ayarları`** üzerinden `@BotFather` tokenı ile eklenebilir.
-  - Otomatik olarak **yalnızca kendi Telegram hesabınızın ID’sine kilitlenir**; başka kullanıcılar bota erişemez.
-  - Telefondan butonlarla yeni worker ekleyebilir, workerları görüntüleyip duraklatabilir/silebilir ve logları okuyabilirsiniz.
-  - Video aktarım hatası, kanal çözümleme hatası, hız sınırı (`FloodWait`) veya geçmiş tarama tamamlandığında anında bot sohbetine (veya seçtiğiniz ayrı bir bildirim kanalına) bildirim gönderir.
-- **İsteğe bağlı blur / spoiler kaldırma**: Blurlu (`spoiler`) videolara sahip kanallardan kopyalama yaparken worker bazında blur’u kaldırmayı veya korumayı seçebilirsiniz; korumasız kanallarda sıfır trafikle anında, korumalı kanallarda sıfır-disk akışla uygulanır.
-- **Çoklu worker yönetimi & canlı ekran**:
-  - **Yeni worker ekle**: Bağlı Telegram hesabındaki tüm kanalları/grupları listeler (arama sonrası önceki listeyi temizleyerek yalnızca son sonuçları gösterir); önce kaynak kanalı, sonra yazma yetkinizin olduğu hedef kanalı seçmenizi ister.
-  - **Workerları görüntüle & yönet**: Aktarım sürerken **2 saniyede bir otomatik canlı yenilenen** tablo ve üst durum kartı; worker’ı durdurmadan `a` ile ad değiştirme, `p` ile duraklat/devam ettir ve `l` ile worker logları.
-  - **Worker sil**: Seçilen worker’ı anında durdurur ve kaldırır.
-- **Esnek kopyalama modları**:
-  - **Geçmiş + Yeni videolar**: Kanaldaki eski videoları baştan sona sırayla aktarır, ardından yeni gelen videoları canlı takip eder.
-  - **Sadece yeni gelen videolar**: Kanalı canlı izler, yeni video paylaşıldıkça anında kopyalar.
-  - **Sadece geçmiş videolar**: Tek seferlik arşiv aktarımı yapar.
-- **Kaldığı yerden devam ve mükerrer koruma**: Sunucu veya konteyner yeniden başlasa bile kopyalanan video ID’leri SQLite veritabanında tutulduğu için aynı video tekrar gönderilmez.
-- **Türkçe & İngilizce dil desteği**: `startcli.sh` ana menüsündeki **`[7] Dil / Language`** seçeneğiyle (ve ilk kurulumda) Türkçe ve İngilizce arasında anında geçiş yapılabilir; seçim SQLite’a kaydedilir ve CLI, arka plan servisi ile Telegram yönetim botunu eşzamanlı günceller.
-- **Güzel ve sade terminal arayüzü**: `startcli.sh` üzerinden renkli, tablolu, etkileşimli yönetim ekranı.
+**Telegram Worker**, seçtiğiniz kanallardaki videoları kendi kanalınıza veya **Kayıtlı Mesajlar** bölümüne kopyalar. Her worker bir kaynak ile bir hedefi eşleştirir. Örneğin bir kanaldaki eski dersleri arşivlerken başka bir kanalda yalnızca yeni yayınları takip edebilirsiniz.
+
+Servis Docker Compose ile arka planda çalışır. SSH bağlantısını kapatsanız bile aktarımlar sürer. Worker’ları terminalden veya isteğe bağlı Telegram botundan yönetebilirsiniz.
+
+> [!IMPORTANT]
+> Yalnızca erişim ve paylaşım izniniz olan içerikleri aktarın.
 
 ---
 
-## Gereksinimler
+## Arayüz Galerisi
 
-- **Linux sunucu** (Ubuntu / Debian / CentOS vb. — 1 GB RAM’li sunucularda bile rahatça çalışır)
-- **Docker** ve **Docker Compose** (`docker compose version` çalışır durumda olmalı)
-- Kendi Telegram hesabınız için **API ID** ve **API Hash** (ücretsiz, 1 dakikada alınır):
-  1. [https://my.telegram.org](https://my.telegram.org) adresine gidin ve telefon numaranızla giriş yapın.
-  2. **API development tools** menüsüne girip yeni bir uygulama oluşturun.
-  3. Ekranda verilen `App api_id` ve `App api_hash` değerlerini not alın.
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/tr/progress.svg" alt="Aktarım ilerlemesi" width="100%">
+      <br><strong>Canlı durum</strong> — Dosya adı, boyut ve ilerleme
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/tr/workers.svg" alt="Worker tablosu" width="100%">
+      <br><strong>Worker yönetimi</strong> — Kaynak, hedef ve sayaçlar
+    </td>
+  </tr>
+</table>
+
+_Görseller uygulamanın terminal arayüzünden örnek verilerle üretildi. Büyütmek için görsele tıklayın._
+
+---
+
+## Özellikler
+
+| Aktarım modu | Geçmiş videolar | Yeni videolar |
+| --- | :---: | :---: |
+| **Geçmiş + Yeni** | ✓ | ✓ |
+| **Sadece Yeni** | — | ✓ |
+| **Sadece Geçmiş** | ✓ | — |
+
+- **Aktarım yöntemi** — Uygun videolar Telegram içinde kopyalanır. Akış gerektiğinde servis videoyu geçici dosya oluşturmadan 512 KiB parçalarla RAM üzerinden aktarır. En fazla dört indirme ve dört yükleme görevi paralel çalışır.
+- **Açıklama ve spoiler** — Her worker için açıklamayı korumayı ve spoiler bulanıklığını kaldırmayı ayrı ayrı seçebilirsiniz.
+- **Geçmiş taraması** — SQLite, her worker için tarama konumunu ve kopyalanan mesaj kimliklerini saklar. Yeniden başlatınca tarama kayıtlı konumdan sürer.
+- **Canlı takip** — Aktarım sırasında tablo iki saniyede bir yenilenir. Hatalar, hız sınırı ve geçmiş taramasının tamamlanması için bot bildirimi alabilirsiniz.
+- **Boşta çalışma** — Worker’lar mesaj kuyruğunda bekler. Bot boşta tek istekte 50 saniyeye kadar bekler ve komut geldiğinde yanıtı hemen alabilir. Aktarımlar durduktan 15 saniye sonra servis kullanılmayan belleği serbest bırakmayı dener.
 
 ---
 
 ## Kurulum
 
-### Yöntem 1: Hazır Release ZIP ile Kurulum (Önerilen)
+Ubuntu veya başka bir Linux sunucusunda Docker ve Docker Compose gerekir. AWS EC2 üzerinde de aynı adımları uygulayın. Yönetim arayüzü yerel Unix soketini kullanır. Uygulama için gelen bağlantı portu açmanız gerekmez.
+
+### 1. Projeyi indirin
 
 ```bash
-curl -LO https://github.com/alpperen09/telegram-worker/releases/download/v0.4/telegram-worker-v0.4.zip
-unzip telegram-worker-v0.4.zip
-cd telegram-worker
+git clone https://github.com/alpperen09/telegram-worker.git tgworker
+cd tgworker
 chmod +x startcli.sh
 ./startcli.sh
 ```
 
-### Yöntem 2: Git ile Kurulum
+<details>
+<summary><strong>Alternatif kurulum • ZIP indir</strong></summary>
 
 ```bash
-git clone https://github.com/alpperen09/telegram-worker.git
-cd telegram-worker
+curl -fL https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip -o telegram-worker.zip
+unzip telegram-worker.zip
+cd telegram-worker-main
 chmod +x startcli.sh
 ./startcli.sh
 ```
 
-> `./startcli.sh` ilk çalıştırmada Docker imajını otomatik derler, `tgworker` arka plan servisini başlatır ve yönetim ekranını açar.
+</details>
+
+### 2. Telegram hesabını bağlayın
+
+1. [my.telegram.org](https://my.telegram.org) üzerinden **API ID** ve **API Hash** alın.
+2. İlk açılışta dili seçin. API bilgilerini ve telefon numaranızı ülke koduyla girin.
+3. Telegram doğrulama kodunu ve etkinse iki adımlı doğrulama şifrenizi girin. Bot kurulumunu daha sonraya bırakabilirsiniz.
+
+### 3. İlk worker’ı oluşturun
+
+**[1] Yeni worker ekle** seçeneğini açın. Kanal adını yazarak kaynağı arayın. Ardından paylaşım yetkiniz olan hedefi seçin. Aktarım modunu, açıklama ve spoiler ayarlarını onaylayın. **[2]** ile ilerlemeyi izleyin.
 
 ---
 
-### Ubuntu / EC2 üzerinde mevcut kurulumu güncelleme
+## Kısayollar
 
-Python 3.12 ve Telethon oturum biçimi korunur. Compose, sunucudaki `./data` dizinini doğrudan bağlar. Aynı dizini kullanan ikinci bir güncel daemon, oturumu açmadan çıkar. Önceki sürümlerde bu kilit bulunmadığından geçişte eski servisi mutlaka durdurun.
+| Ana menü | İşlem |
+| :---: | --- |
+| **1** | Worker ekle |
+| **2** | Worker’ları izle ve yönet |
+| **3** | Worker sil |
+| **4** | Logları görüntüle |
+| **5** | Telegram hesabı ve API ayarları |
+| **6** | Yönetim botunu yapılandır |
+| **7** | Türkçe ve İngilizce arasında geçiş yap |
+| **0** | Servisi çalışır bırakarak çık |
 
-1. Yeni kaynak kodunu ayrı bir dizinde hazırlayın. İmajı önceden `docker build -t tgworker-upgrade:local .` ile derleyin. `data` dizinini imaja veya Git'e eklemeyin.
-2. Eski kurulumda aktif aktarım olmadığını kontrol edin. `docker compose stop -t 60 tgworker` çalıştırın ve `docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' tgworker` çıktısının `exited 0` olduğunu doğrulayın.
-3. Yeni servis kapalıyken eski kodu ve tüm `data` dizinini yalnızca sizin erişebildiğiniz ayrı bir dizine yedekleyin. SQLite yardımcı dosyalarını da saklayın. Telegram oturum dosyası ve bot bilgileri gizlidir.
-4. Eski dizinde yalnızca uygulama ve kurulum dosyalarını güncelleyin. `data` yerinde kalsın. `docker compose up -d --build` çalıştırın. `./startcli.sh` üzerinden hesabı, worker durumlarını ve kopya sayılarını kontrol edin. Kurulum ekranı beklenmedik şekilde açılırsa oturumu sıfırlamadan önce veri bağlantısını kontrol edin.
+**Worker ekranında** • **r** yenile • **p** duraklat veya devam et • **a** ad değiştir • **l** logları aç • **Enter** ana menüye dön
 
-**Boşta kaynak kullanımı** — Worker'lar yeni mesaj beklerken kuyrukta uyur. Yönetim botu Telegram'dan tek istekte 50 saniyeye kadar yanıt bekler. Komut geldiğinde bekleme hemen sona erer. Başlangıç, kanal listeleme ve aktarım sonrasında 15 saniyelik sakin dönemde kullanılmayan bellek bir kez temizlenir. Sürekli çalışan bir temizlik döngüsü yoktur.
+## Yönetim Botu
 
-Testleri sahte Telegram istemcisi ve geçici veritabanıyla çalıştırmak için proje dizininde şu komutları kullanın.
+[@BotFather](https://t.me/BotFather) ile bot oluşturun. Botunuza **/start** gönderin ve **[6]** menüsünden tokenı kaydedin. Test bildirimiyle bağlantıyı kontrol edin. Bot yalnızca bağlı Telegram hesabının komutlarını kabul eder. Bildirimleri ayrı bir kanala yönlendirecekseniz bota orada paylaşım yetkisi verin.
+
+| Komut | İşlev |
+| --- | --- |
+| `/start` | Ana panel |
+| `/workers` | Worker listesi ve yönetim |
+| `/add` | Yeni worker sihirbazı |
+| `/logs` | Son loglar |
+| `/status` | Hesap ve aktarım durumu |
+
+---
+
+## Güncelleme
+
+> [!WARNING]
+> `data/` dizini Telegram oturumunu, API bilgilerini ve varsa bot tokenını içerir. Yedekleri gizli tutun. Aynı dizinle iki servis çalıştırmayın.
+
+Git ile kurduysanız önce **[2]** ekranında aktif aktarım olmadığını doğrulayın. Proje dizininde eski servisi durdurun.
+
+```bash
+docker compose stop -t 60 tgworker
+docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' tgworker
+```
+
+Çıktı `exited 0` olduğunda tüm veri dizinini yedekleyin. Yedekleme başarılıysa güncellemeyi başlatın.
+
+```bash
+(umask 077 && sudo tar -C "$PWD" -czf - data > "$HOME/tgworker-$(date +%Y%m%d-%H%M%S).tar.gz") &&
+git pull --ff-only &&
+docker compose up -d --build
+```
+
+ZIP kurulumunda aynı durdurma ve yedekleme adımlarını izleyin. Yeni paketi ayrı dizine çıkarın. Mevcut `data/` dizinini koruyarak uygulama dosyalarını güncelleyin ve `docker compose up -d --build` çalıştırın. Her iki yöntemde de `./startcli.sh` ile oturumu, worker durumlarını ve sayaçları kontrol edin.
+
+## Sık Sorulan Sorular
+
+<details>
+<summary><strong>SSH bağlantısını kapatırsam aktarım durur mu?</strong></summary>
+
+Hayır. **[0]** ile terminalden çıkabilirsiniz. Servisin durumunu `docker compose ps`, canlı logları `docker compose logs -f` ile izleyin. Servisi tamamen durdurmak için `docker compose down` kullanın.
+</details>
+
+<details>
+<summary><strong>Güncelleme sonrasında yeniden kod istenirse ne yapmalıyım?</strong></summary>
+
+Hesabı sıfırlamadan önce doğru proje dizininde olduğunuzu kontrol edin. `data/session.session` Telegram oturumunu, `data/state.db` ayarları ve aktarım geçmişini tutar. Compose bu dizini `/app/data` yoluna bağlamalıdır.
+</details>
+
+<details>
+<summary><strong>Geçici olarak durdurmak istediğim worker’ı silmeli miyim?</strong></summary>
+
+**[2] → p** ile duraklatın. Worker silindiğinde o worker’a ait kopyalama kayıtları da silinir. Yeni oluşturulan worker eski kayıtları devralmaz.
+</details>
+
+---
+
+## Sürüm Geçmişi
+
+<details open>
+<summary><strong>main</strong> — Boşta kaynak kullanımı ve Docker</summary>
+
+- Kaynağa göre mesaj yönlendirme ve aktarım sonrası bellek temizliği.
+- Aynı veri dizinini kullanan ikinci servise karşı kilit ve 60 saniyelik kapanış süresi.
+- Docker derlemesinden oturum dosyalarının hariç tutulması ve yedi otomatik test.
+</details>
+
+<details>
+<summary><strong>v0.4 – v0.0</strong> — Önceki sürümler</summary>
+
+- **v0.4** — Türkçe ve İngilizce arayüz, kalıcı dil seçimi.
+- **v0.3** — Canlı ad değişikliği, spoiler ayarları ve iki saniyelik ekran yenileme.
+- **v0.2** — Paralel indirme ve yükleme, aktarım hızı kaydı.
+- **v0.1** — Yönetim botu ve hata bildirimleri.
+- **v0.0** — İlk sürüm.
+</details>
+
+## Mimari, Testler ve Katkı
+
+```text
+app/
+├── daemon.py   # Telegram bağlantısı, worker’lar ve Unix soketi
+├── relay.py    # Video kopyalama ve RAM üzerinden aktarım
+├── config.py   # SQLite, ayarlar ve geçmiş
+├── cli.py      # Terminal ekranları
+├── bot.py      # Yönetim botu ve bildirimler
+└── i18n.py     # Türkçe ve İngilizce metinler
+```
+
+Testler geçici veritabanı ve sahte Telegram istemcisi kullanır. Gerçek oturum gerektirmez.
 
 ```bash
 docker build -t tgworker-test:local .
 docker run --rm --network none -v "$PWD/tests:/tests:ro" tgworker-test:local python -m unittest discover -s /tests -v
 ```
 
-## Kullanım
+[Hata bildirirken](https://github.com/alpperen09/telegram-worker/issues) adımları ve ilgili logları ekleyin. Telefon numarası, kanal bilgileri, API anahtarı ve bot tokenını gizleyin. Oturum dosyasını paylaşmayın.
 
-### 1. İlk Kurulum (Yalnızca İlk Seferde)
-`./startcli.sh` çalıştırıldığında Telegram oturumu henüz açılmamışsa kurulum sihirbazı otomatik başlar:
-1. `Telegram API ID` ve `Telegram API Hash` bilgilerinizi girin.
-2. Uluslararası formatta telefon numaranızı girin (örn. `+905551112233`).
-3. Telegram uygulamanıza gelen doğrulama kodunu girin (hesabınızda İki Adımlı Doğrulama / 2FA açıksa şifrenizi de soracaktır).
-4. İsteğe bağlı olarak hemen ardından **Telegram Yönetim Botu** tokenınızı ekleyebilir veya atlayıp sonradan ana menüden ekleyebilirsiniz.
-5. Giriş tamamlandığında oturum sunucudaki `./data/` klasörüne kaydedilir; sonraki açılışlarda tekrar sorulmaz.
+### Lisans
 
-### 2. Yeni Worker Ekleme
-Ana menüden **`[1] Yeni worker ekle`** seçeneğini seçin:
-1. **Kaynak kanal seçimi**: Hesabınızdaki kanallar ve gruplar listelenir (`🔒 Korumalı` / `Açık` etiketiyle). Numara yazarak seçebilir veya metin yazarak hızlıca filtreleyebilirsiniz.
-2. **Hedef kanal seçimi**: Videoların kopyalanacağı, gönderim yetkinizin bulunduğu kanallar veya **Kayıtlı Mesajlar** listelenir.
-3. **Kopyalama modu, açıklama (caption) ve blur/spoiler ayarı**:
-   - `Geçmiş + Yeni`, `Sadece Yeni` veya `Sadece Geçmiş` modunu seçin.
-   - Orijinal video açıklamasının (caption) korunup korunmayacağını ve blurlu (`spoiler`) videolardaki bulanıklığın kaldırılıp kaldırılmayacağını belirleyin.
-4. Onayladığınız anda worker arka planda çalışmaya başlar.
-
-### 3. Workerları Görüntüleme, Duraklatma ve Silme
-- **`[2] Workerları görüntüle & yönet`**: Tüm workerların durumunu, aktarılan/hatalı video sayısını ve anlık yüzde ilerlemesini gösterir. Aynı ekrandan `r` ile yenileyebilir, `p` ile worker duraklatıp devam ettirebilir, `a` ile worker adını durdurmadan değiştirebilir, `l` ile worker loglarını inceleyebilirsiniz.
-- **`[3] Worker sil`**: İstediğiniz worker’ı ID’sini girerek anında durdurup silebilirsiniz.
-- **`[4] Logları görüntüle`**: Sistem ve aktarım loglarını renkli tablo olarak izlersiniz.
-- **`[7] Dil / Language`**: Türkçe ve İngilizce arayüz dili arasında anında geçiş yapabilirsiniz (CLI, servis ve Telegram yönetim botu birlikte güncellenir).
-
-### 4. Telegram Yönetim Botu Kurulumu (Opsiyonel)
-Telefondan SSH açmadan worker yönetmek ve hata/tamamlanma bildirimleri almak için:
-1. Telegram’da `@BotFather` ile `/newbot` yazıp bir **Bot Token** alın.
-2. Oluşturduğunuz bota girip bir kez **`/start`** tuşuna basın *(ayrı bir bildirim kanalı kullanacaksanız botu o kanala yönetici olarak ekleyin)*.
-3. `./startcli.sh` ana menüsünden **`[6] Telegram yönetim botu ayarları`** → **`[1] Bot Token ekle / değiştir`** adımlarını izleyin ve **Test bildirimi** ile doğrulayın.
-
-**Bot komutları:** `/start` (ana panel), `/workers` (worker listesi ve kontrol), `/add` (yeni worker ekleme sihirbazı), `/logs` (son loglar), `/status` (sistem durumu).
-
-### 5. Güvenli Çıkış (Arka Planda Çalışmaya Devam Et)
-İşiniz bittiğinde ana menüden **`[0] Güvenli çıkış`** seçeneğini seçin (veya `Ctrl+C` yapın):
-- Yalnızca terminal yönetim ekranı kapanır.
-- Docker Compose içindeki **`tgworker`** servisi, yönetim botu ve tüm aktif workerlar **arka planda kesintisiz çalışmaya devam eder**.
-- SSH bağlantınızı güvenle kapatabilirsiniz. Yönetim ekranına tekrar girmek istediğinizde `./startcli.sh` çalıştırmanız yeterlidir.
+[GNU Genel Kamu Lisansı v3.0](./LICENSE)
 
 ---
 
-## Yararlı Komutlar
-
-```bash
-# Terminal yönetim ekranını aç
-./startcli.sh
-
-# Arka plan servisinin durumunu gör
-docker compose ps
-
-# Arka plan canlı loglarını takip et
-docker compose logs -f
-
-# Servisi yeniden başlat
-docker compose restart
-
-# Servisi tamamen durdur
-docker compose down
-```
-
----
-
-## Gizlilik ve Güvenlik
-
-- Tüm oturum dosyaları (`session.session`), API bilgileri, bot tokenı ve worker veritabanı (`state.db`) **yalnızca kendi sunucunuzdaki `./data/` klasöründe** (`chmod 700`) saklanır.
-- Yönetim botu yalnızca giriş yapan Telegram hesabının ID’sine yanıt verir; yetkisiz kullanıcıların komutları görmezden gelinir.
-- CLI ile arka plan servisi yalnızca yerel Unix soketi (`/app/data/control.sock`) üzerinden haberleşir; dışarıya hiçbir ağ portu açılmaz.
-- Üçüncü parti hiçbir sunucu, analitik veya dış servis kullanılmaz.
-- Yalnızca erişim ve paylaşım hakkına sahip olduğunuz içerikler için kullanın.
-
-## Lisans
-
-[GNU General Public License v3.0](./LICENSE)
+<div align="center">
+  <sub>Telegram Worker • Linux ve Docker Compose • <a href="./README.en.md">English Documentation</a></sub>
+</div>
