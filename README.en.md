@@ -5,6 +5,7 @@
 ![License](https://img.shields.io/badge/LICENSE-GPLv3-2EA043?style=for-the-badge&logo=github&logoColor=white)
 ![Tests](https://img.shields.io/badge/TESTS-7_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
 ![Python](https://img.shields.io/badge/PYTHON-3.12-F97316?style=for-the-badge&logo=python&logoColor=white)
+![Version](https://img.shields.io/badge/VERSION-v0.5-F97316?style=for-the-badge&logo=rocket&logoColor=white)
 
 <h3>Telegram Worker • Video archiving and live transfers for Telegram channels</h3>
 
@@ -16,7 +17,7 @@
   <a href="#management-bot">Management Bot</a> •
   <a href="#faq">FAQ</a> •
   <a href="#upgrading">Upgrading</a> •
-  <a href="https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip">Download</a>
+  <a href="https://github.com/alpperen09/telegram-worker/releases/download/v0.5/telegram-worker-v0.5.zip">Download</a>
 </p>
 
 <p>
@@ -94,9 +95,9 @@ chmod +x startcli.sh
 <summary><strong>Alternative installation • Download ZIP</strong></summary>
 
 ```bash
-curl -fL https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip -o telegram-worker.zip
+curl -fL https://github.com/alpperen09/telegram-worker/releases/download/v0.5/telegram-worker-v0.5.zip -o telegram-worker.zip
 unzip telegram-worker.zip
-cd telegram-worker-main
+cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh
 ```
@@ -191,7 +192,7 @@ Use **[2] → p** to pause. Deleting a worker also removes its copied message re
 ## Changelog
 
 <details open>
-<summary><strong>main</strong> — Idle resource usage and Docker</summary>
+<summary><strong>v0.5</strong> — Idle resource usage and Docker</summary>
 
 - Route messages by source and release unused memory after transfers.
 - Lock the data directory against a second service and allow 60 seconds for shutdown.

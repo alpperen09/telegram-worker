@@ -5,6 +5,7 @@
 ![License](https://img.shields.io/badge/LICENSE-GPLv3-2EA043?style=for-the-badge&logo=github&logoColor=white)
 ![Tests](https://img.shields.io/badge/TESTS-7_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
 ![Python](https://img.shields.io/badge/PYTHON-3.12-F97316?style=for-the-badge&logo=python&logoColor=white)
+![Version](https://img.shields.io/badge/VERSION-v0.5-F97316?style=for-the-badge&logo=rocket&logoColor=white)
 
 <h3>Telegram Worker • Telegram kanallarında video arşivleme ve canlı aktarım</h3>
 
@@ -16,7 +17,7 @@
   <a href="#yönetim-botu">Yönetim Botu</a> •
   <a href="#sık-sorulan-sorular">Sık Sorulan Sorular</a> •
   <a href="#güncelleme">Güncelleme</a> •
-  <a href="https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip">İndir</a>
+  <a href="https://github.com/alpperen09/telegram-worker/releases/download/v0.5/telegram-worker-v0.5.zip">İndir</a>
 </p>
 
 <p>
@@ -94,9 +95,9 @@ chmod +x startcli.sh
 <summary><strong>Alternatif kurulum • ZIP indir</strong></summary>
 
 ```bash
-curl -fL https://github.com/alpperen09/telegram-worker/archive/refs/heads/main.zip -o telegram-worker.zip
+curl -fL https://github.com/alpperen09/telegram-worker/releases/download/v0.5/telegram-worker-v0.5.zip -o telegram-worker.zip
 unzip telegram-worker.zip
-cd telegram-worker-main
+cd telegram-worker
 chmod +x startcli.sh
 ./startcli.sh
 ```
@@ -191,7 +192,7 @@ Hesabı sıfırlamadan önce doğru proje dizininde olduğunuzu kontrol edin. `d
 ## Sürüm Geçmişi
 
 <details open>
-<summary><strong>main</strong> — Boşta kaynak kullanımı ve Docker</summary>
+<summary><strong>v0.5</strong> — Boşta kaynak kullanımı ve Docker</summary>
 
 - Kaynağa göre mesaj yönlendirme ve aktarım sonrası bellek temizliği.
 - Aynı veri dizinini kullanan ikinci servise karşı kilit ve 60 saniyelik kapanış süresi.
