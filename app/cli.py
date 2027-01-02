@@ -189,6 +189,7 @@ def _status_snapshot(status: dict[str, Any]) -> Any:
         status.get("worker_count"),
         bool(bot.get("running")),
         bot.get("username"),
+        int(status.get("queued_count", 0)),
         transfers,
     )
 
@@ -199,12 +200,14 @@ def _workers_snapshot(workers: list[dict[str, Any]]) -> Any:
             w.get("id"),
             w.get("name"),
             w.get("enabled"),
+            bool(w.get("catchup_missed", 0)),
             w.get("copied_count"),
             w.get("failed_count"),
             w.get("last_error"),
             (w.get("runtime") or {}).get("phase"),
             (w.get("runtime") or {}).get("progress_pct"),
             (w.get("runtime") or {}).get("current_file"),
+            (w.get("runtime") or {}).get("queued_count", 0),
         )
         for w in workers
     )
@@ -710,10 +713,16 @@ async def action_add_worker(api: DaemonAPI, lang: str) -> None:
     mode = {"1": "both", "2": "live", "3": "history"}[mode_choice]
     keep_caption = Confirm.ask(t(lang, "cli_cap_ask"), default=True)
     strip_spoiler = Confirm.ask(t(lang, "cli_sp_ask"), default=True)
+    catchup_missed = Confirm.ask(t(lang, "cli_catchup_ask"), default=True) if mode in ("both", "live") else False
     default_name = f"{source['title']} → {target['title']}"
     name = Prompt.ask(t(lang, "cli_worker_name_prompt"), default=default_name).strip() or default_name
 
     method_note = t(lang, "cli_method_protected") if source.get("protected") else t(lang, "cli_method_open")
+    cu_val = (
+        (t(lang, "val_on") if catchup_missed else t(lang, "val_off"))
+        if mode in ("both", "live")
+        else t(lang, "val_na")
+    )
     console.print(
         Panel(
             t(
@@ -727,6 +736,7 @@ async def action_add_worker(api: DaemonAPI, lang: str) -> None:
                 mode=mode_label(lang, mode),
                 cap=t(lang, "val_will_keep") if keep_caption else t(lang, "val_will_remove"),
                 sp=t(lang, "val_will_remove") if strip_spoiler else t(lang, "val_will_keep"),
+                cu=cu_val,
                 method=method_note,
             ),
             title=t(lang, "cli_summary_title"),
@@ -755,6 +765,7 @@ async def action_add_worker(api: DaemonAPI, lang: str) -> None:
                 "mode": mode,
                 "keep_caption": keep_caption,
                 "strip_spoiler": strip_spoiler,
+                "catchup_missed": catchup_missed,
             },
         )
     if created.get("ok"):
@@ -784,16 +795,24 @@ def build_workers_table(workers: list[dict[str, Any]], lang: str) -> Table:
     for w in workers:
         rt = w.get("runtime") or {}
         phase = rt.get("phase", "idle")
+        queued_count = int(rt.get("queued_count", 0))
         badge = cli_phase_badge(lang, phase)
         if phase == "copying":
             fname = (rt.get("current_file") or "")[:18]
-            badge = f"{badge}\n[dim]{rt.get('progress_pct', 0)}% · {fname}[/dim]"
+            extra = f" · +{queued_count}" if queued_count > 0 else ""
+            badge = f"{badge}\n[dim]{rt.get('progress_pct', 0)}% · {fname}{extra}[/dim]"
+        elif phase == "queued":
+            fname = (rt.get("current_file") or "")[:18]
+            detail = t(lang, "cli_queued_count", count=queued_count) if queued_count > 0 else fname
+            badge = f"{badge}\n[dim]{detail}[/dim]"
         elif w.get("last_error") and phase == "error":
             badge = f"{badge}\n[dim red]{w['last_error'][:26]}[/dim red]"
 
         lock = "🔒 " if w.get("source_protected") else ""
         route = f"{lock}{w['source_title']}\n[dim]↳ {w['target_title']}[/dim]"
         tags: list[str] = []
+        if w.get("mode") in ("both", "live") and w.get("catchup_missed"):
+            tags.append(t(lang, "tag_catchup"))
         if not w.get("keep_caption"):
             tags.append(t(lang, "tag_no_caption"))
         if w.get("strip_spoiler"):
@@ -818,7 +837,7 @@ async def action_view_workers(api: DaemonAPI, lang: str) -> None:
         res = await api.request("GET", "/workers")
         ws = res.get("workers") or []
         transferring = any(
-            (w.get("runtime") or {}).get("phase") in ("copying", "history", "starting")
+            (w.get("runtime") or {}).get("phase") in ("copying", "queued", "catchup", "history", "starting")
             for w in ws
         )
         screen = Group(build_workers_table(ws, lang), Text.from_markup(footer_markup))
@@ -854,6 +873,17 @@ async def action_view_workers(api: DaemonAPI, lang: str) -> None:
                 if toggled.get("ok"):
                     state = t(lang, "cli_state_enabled") if toggled["worker"]["enabled"] else t(lang, "cli_state_paused")
                     console.print(t(lang, "cli_toggle_ok", wid=wid, state=state))
+                else:
+                    console.print(f"{t(lang, 'cli_err')} {toggled.get('error', t(lang, 'cli_op_failed'))}")
+                await asyncio.sleep(0.8)
+            continue
+        if cmd in ("t", "c"):
+            wid = Prompt.ask(t(lang, "cli_catchup_prompt")).strip()
+            if wid.isdigit():
+                toggled = await api.request("POST", f"/workers/{wid}/catchup")
+                if toggled.get("ok"):
+                    state = t(lang, "cli_catchup_on") if toggled["worker"].get("catchup_missed") else t(lang, "cli_catchup_off")
+                    console.print(t(lang, "cli_catchup_ok", wid=wid, state=state))
                 else:
                     console.print(f"{t(lang, 'cli_err')} {toggled.get('error', t(lang, 'cli_op_failed'))}")
                 await asyncio.sleep(0.8)
@@ -1001,7 +1031,7 @@ async def run_cli() -> None:
         async def fetch_main_menu() -> tuple[Any, dict[str, Any], Any, bool]:
             st = await api.request("GET", "/status")
             cur_lang = _set_lang(st.get("lang"))
-            transferring = bool(st.get("active_transfers"))
+            transferring = bool(st.get("active_transfers")) or int(st.get("queued_count", 0)) > 0
             screen = Group(build_header_panel(st, lang=cur_lang), build_main_menu_panel(cur_lang))
             return screen, st, _status_snapshot(st), transferring
 

@@ -47,6 +47,7 @@ class RelayStats:
     method: str  # "forwarded" | "streamed"
     total_bytes: int
     elapsed_sec: float
+    sequential: bool = False
 
     @property
     def speed_mbps(self) -> float:
@@ -90,16 +91,16 @@ async def _invoke_with_flood(
     *,
     lang: str = "tr",
 ) -> Any:
-    for attempt in range(4):
+    for attempt in range(5):
         try:
             return await client(request)
         except FloodWaitError as exc:
-            wait = min(int(exc.seconds) + 1, 120)
+            wait = min(max(1, int(exc.seconds) + 2), 600)
             if log_cb:
                 log_cb(t(lang, "flood_wait", wait=wait))
             await asyncio.sleep(wait)
         except (TimeoutError, ConnectionError, OSError):
-            if attempt >= 3:
+            if attempt >= 4:
                 raise
             await asyncio.sleep(1.5 * (2**attempt))
     return await client(request)
@@ -146,6 +147,8 @@ async def relay_video_zero_disk(
     source_protected: bool,
     keep_caption: bool = True,
     strip_spoiler: bool = False,
+    sequential: bool = False,
+    chunk_delay_sec: float = 0.0,
     progress_cb: Callable[[int, int], None] | None = None,
     log_cb: Callable[[str], None] | None = None,
     lang: str = "tr",
@@ -154,9 +157,13 @@ async def relay_video_zero_disk(
     Copy a Telegram video directly to target channel with ZERO disk writes.
     1) Unprotected channels: instant server-side ForwardMessagesRequest (drop_author=True),
        or zero-byte InputMediaDocument(spoiler=False) when strip_spoiler=True on spoilered videos.
-    2) Protected (noforwards) channels: Option 2 parallel pipelined MTProto streaming
-       (4x parallel 512 KiB download workers -> bounded 3 MiB RAM queue -> 4x parallel
-       512 KiB upload workers + concurrent thumbnail copy -> SendMediaRequest).
+    2) Protected (noforwards) channels:
+       - sequential=True (live mode): single-threaded 1x1 MTProto streaming (download 1 chunk ->
+         upload 1 chunk -> optional gentle pause -> sequential thumb -> SendMediaRequest) to
+         minimize FloodWait risk.
+       - sequential=False (history mode): Option 2 parallel pipelined MTProto streaming
+         (4x parallel 512 KiB download workers -> bounded 3 MiB RAM queue -> 4x parallel
+         512 KiB upload workers + concurrent thumbnail copy -> SendMediaRequest).
     """
     started = time.monotonic()
     size = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
@@ -230,20 +237,33 @@ async def relay_video_zero_disk(
                 if "FORWARDS_RESTRICTED" not in str(exc).upper() and "PROTECTED" not in str(exc).upper():
                     raise
 
-    # Tier 2: Option 2 zero-disk parallel pipelined MTProto relay.
+    # Tier 2: Zero-disk MTProto relay (single-stream sequential for live, 4x4 pipelined for history).
     for ref_attempt in range(2):
         try:
-            total = await _stream_chunks_pipelined(
-                client,
-                msg,
-                dst_entity,
-                keep_caption=keep_caption,
-                strip_spoiler=strip_spoiler,
-                progress_cb=progress_cb,
-                log_cb=log_cb,
-                lang=lang,
-            )
-            return RelayStats("streamed", total, max(0.001, time.monotonic() - started))
+            if sequential:
+                total = await _stream_chunks_sequential(
+                    client,
+                    msg,
+                    dst_entity,
+                    keep_caption=keep_caption,
+                    strip_spoiler=strip_spoiler,
+                    chunk_delay_sec=chunk_delay_sec,
+                    progress_cb=progress_cb,
+                    log_cb=log_cb,
+                    lang=lang,
+                )
+            else:
+                total = await _stream_chunks_pipelined(
+                    client,
+                    msg,
+                    dst_entity,
+                    keep_caption=keep_caption,
+                    strip_spoiler=strip_spoiler,
+                    progress_cb=progress_cb,
+                    log_cb=log_cb,
+                    lang=lang,
+                )
+            return RelayStats("streamed", total, max(0.001, time.monotonic() - started), sequential=sequential)
         except FileReferenceExpiredError:
             if ref_attempt >= 1:
                 raise
@@ -252,7 +272,208 @@ async def relay_video_zero_disk(
                 raise
             msg = refreshed
 
-    return RelayStats("streamed", size, max(0.001, time.monotonic() - started))
+    return RelayStats("streamed", size, max(0.001, time.monotonic() - started), sequential=sequential)
+
+
+async def _send_uploaded_video(
+    client: TelegramClient,
+    msg: Message,
+    dst_entity: Any,
+    *,
+    file_id: int,
+    total_parts: int,
+    is_big: bool,
+    fname: str,
+    mime_type: str,
+    uploaded_thumb: InputFile | None,
+    keep_caption: bool,
+    strip_spoiler: bool,
+    log_cb: Callable[[str], None] | None,
+    lang: str = "tr",
+) -> None:
+    doc = msg.document
+    if is_big:
+        input_file: Any = InputFileBig(id=file_id, parts=total_parts, name=fname)
+    else:
+        input_file = InputFile(id=file_id, parts=total_parts, name=fname, md5_checksum="")
+
+    # Preserve original video dimensions, duration, and streaming flag.
+    video_attr = None
+    for attr in getattr(doc, "attributes", None) or ():
+        if isinstance(attr, DocumentAttributeVideo):
+            video_attr = DocumentAttributeVideo(
+                duration=attr.duration,
+                w=attr.w,
+                h=attr.h,
+                round_message=bool(getattr(attr, "round_message", False)),
+                supports_streaming=True,
+                nosound=bool(getattr(attr, "nosound", False)),
+            )
+            break
+
+    attributes: list[Any] = []
+    if video_attr is not None:
+        attributes.append(video_attr)
+    attributes.append(DocumentAttributeFilename(file_name=fname))
+
+    caption = (msg.message or "") if keep_caption else ""
+    entities = msg.entities if (keep_caption and caption and msg.entities) else None
+    has_spoiler = bool(getattr(getattr(msg, "media", None), "spoiler", False))
+    target_spoiler = has_spoiler and (not strip_spoiler)
+
+    await _invoke_with_flood(
+        client,
+        SendMediaRequest(
+            peer=dst_entity,
+            media=InputMediaUploadedDocument(
+                file=input_file,
+                mime_type=mime_type,
+                attributes=attributes,
+                spoiler=target_spoiler,
+                thumb=uploaded_thumb,
+            ),
+            message=caption,
+            entities=entities,
+            random_id=_random_long(),
+        ),
+        log_cb,
+        lang=lang,
+    )
+
+
+async def _stream_chunks_sequential(
+    client: TelegramClient,
+    msg: Message,
+    dst_entity: Any,
+    *,
+    keep_caption: bool,
+    strip_spoiler: bool,
+    chunk_delay_sec: float = 0.0,
+    progress_cb: Callable[[int, int], None] | None,
+    log_cb: Callable[[str], None] | None,
+    lang: str = "tr",
+) -> int:
+    """
+    Single-threaded, unhurried zero-disk MTProto streaming (1x1):
+    downloads one 512 KiB chunk, uploads that exact chunk, optionally pauses briefly,
+    then moves to the next chunk. Thumbnail is uploaded sequentially after video parts.
+    Guarantees at most 1 MTProto request in flight to avoid FloodWait.
+    """
+    doc = msg.document
+    total_size = int(getattr(doc, "size", 0) or 0)
+    if total_size <= 0:
+        raise ValueError(t(lang, "empty_video"))
+
+    mime_type = getattr(doc, "mime_type", None) or "video/mp4"
+    fname = video_filename(msg)
+    is_big = total_size >= BIG_FILE_THRESHOLD
+    total_parts = math.ceil(total_size / PART_SIZE)
+    file_id = _random_long()
+
+    part_idx = 0
+    uploaded_bytes = 0
+    last_report = 0.0
+    download_attempts = 0
+
+    while part_idx < total_parts:
+        stream = client.iter_download(
+            msg.media,
+            offset=part_idx * PART_SIZE,
+            chunk_size=PART_SIZE,
+            request_size=PART_SIZE,
+            file_size=total_size,
+        )
+        aiter_stream = stream.__aiter__()
+        reconnect = False
+        try:
+            while part_idx < total_parts:
+                try:
+                    raw_chunk = await aiter_stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except FloodWaitError as exc:
+                    download_attempts += 1
+                    if download_attempts > 4:
+                        raise
+                    wait = min(max(1, int(exc.seconds) + 2), 600)
+                    if log_cb:
+                        log_cb(t(lang, "flood_wait", wait=wait))
+                    await asyncio.sleep(wait)
+                    reconnect = True
+                    break
+                except (TimeoutError, ConnectionError, OSError):
+                    download_attempts += 1
+                    if download_attempts > 3:
+                        raise
+                    await asyncio.sleep(1.5 * (2 ** (download_attempts - 1)))
+                    reconnect = True
+                    break
+
+                data = bytes(raw_chunk)
+                expected_len = min(PART_SIZE, total_size - part_idx * PART_SIZE)
+                if len(data) != expected_len:
+                    raise RuntimeError(
+                        t(lang, "chunk_size_mismatch", part=part_idx, expected=expected_len, got=len(data))
+                    )
+                if is_big:
+                    req: Any = SaveBigFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=total_parts,
+                        bytes=data,
+                    )
+                else:
+                    req = SaveFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        bytes=data,
+                    )
+                await _invoke_with_flood(client, req, log_cb, lang=lang)
+                part_len = len(data)
+                del data  # Release 512 KiB RAM buffer immediately.
+                uploaded_bytes += part_len
+                part_idx += 1
+                download_attempts = 0
+                if progress_cb:
+                    now = time.monotonic()
+                    if now - last_report >= 0.15 or uploaded_bytes >= total_size:
+                        last_report = now
+                        progress_cb(min(uploaded_bytes, total_size), total_size)
+                if chunk_delay_sec > 0 and part_idx < total_parts:
+                    await asyncio.sleep(chunk_delay_sec)
+        finally:
+            if hasattr(stream, "close"):
+                try:
+                    await stream.close()
+                except Exception:
+                    pass
+        if reconnect:
+            continue
+        if part_idx < total_parts:
+            raise RuntimeError(t(lang, "incomplete_transfer", done=part_idx, total=total_parts))
+
+    if chunk_delay_sec > 0:
+        await asyncio.sleep(chunk_delay_sec)
+    uploaded_thumb = await _upload_thumb_in_ram(client, msg, log_cb, lang=lang)
+    if chunk_delay_sec > 0 and uploaded_thumb is not None:
+        await asyncio.sleep(chunk_delay_sec)
+
+    await _send_uploaded_video(
+        client,
+        msg,
+        dst_entity,
+        file_id=file_id,
+        total_parts=total_parts,
+        is_big=is_big,
+        fname=fname,
+        mime_type=mime_type,
+        uploaded_thumb=uploaded_thumb,
+        keep_caption=keep_caption,
+        strip_spoiler=strip_spoiler,
+        log_cb=log_cb,
+        lang=lang,
+    )
+    return total_size
 
 
 async def _stream_chunks_pipelined(
@@ -400,51 +621,19 @@ async def _stream_chunks_pipelined(
 
     uploaded_thumb = await thumb_task
 
-    if is_big:
-        input_file: Any = InputFileBig(id=file_id, parts=total_parts, name=fname)
-    else:
-        input_file = InputFile(id=file_id, parts=total_parts, name=fname, md5_checksum="")
-
-    # Preserve original video dimensions, duration, and streaming flag.
-    video_attr = None
-    for attr in getattr(doc, "attributes", None) or ():
-        if isinstance(attr, DocumentAttributeVideo):
-            video_attr = DocumentAttributeVideo(
-                duration=attr.duration,
-                w=attr.w,
-                h=attr.h,
-                round_message=bool(getattr(attr, "round_message", False)),
-                supports_streaming=True,
-                nosound=bool(getattr(attr, "nosound", False)),
-            )
-            break
-
-    attributes: list[Any] = []
-    if video_attr is not None:
-        attributes.append(video_attr)
-    attributes.append(DocumentAttributeFilename(file_name=fname))
-
-    caption = (msg.message or "") if keep_caption else ""
-    entities = msg.entities if (keep_caption and caption and msg.entities) else None
-    has_spoiler = bool(getattr(getattr(msg, "media", None), "spoiler", False))
-    target_spoiler = has_spoiler and (not strip_spoiler)
-
-    await _invoke_with_flood(
+    await _send_uploaded_video(
         client,
-        SendMediaRequest(
-            peer=dst_entity,
-            media=InputMediaUploadedDocument(
-                file=input_file,
-                mime_type=mime_type,
-                attributes=attributes,
-                spoiler=target_spoiler,
-                thumb=uploaded_thumb,
-            ),
-            message=caption,
-            entities=entities,
-            random_id=_random_long(),
-        ),
-        log_cb,
+        msg,
+        dst_entity,
+        file_id=file_id,
+        total_parts=total_parts,
+        is_big=is_big,
+        fname=fname,
+        mime_type=mime_type,
+        uploaded_thumb=uploaded_thumb,
+        keep_caption=keep_caption,
+        strip_spoiler=strip_spoiler,
+        log_cb=log_cb,
         lang=lang,
     )
     return total_size

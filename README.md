@@ -3,7 +3,7 @@
 ![Telegram Worker](https://img.shields.io/badge/TELEGRAM_WORKER-229ED9?style=for-the-badge&logo=telegram&logoColor=white)
 ![Platform](https://img.shields.io/badge/Linux-Docker_Compose-0078D7?style=for-the-badge&logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/LICENSE-GPLv3-2EA043?style=for-the-badge&logo=github&logoColor=white)
-![Tests](https://img.shields.io/badge/TESTS-7_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
+![Tests](https://img.shields.io/badge/TESTS-11_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
 ![Python](https://img.shields.io/badge/PYTHON-3.12-F97316?style=for-the-badge&logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/VERSION-v0.5-F97316?style=for-the-badge&logo=rocket&logoColor=white)
 
@@ -11,6 +11,7 @@
 
 <p>
   <a href="#özellikler">Özellikler</a> •
+  <a href="#floodwait-koruması-ve-önlemler">FloodWait Koruması</a> •
   <a href="#arayüz-galerisi">Arayüz Galerisi</a> •
   <a href="#kurulum">Kurulum</a> •
   <a href="#kısayollar">Kısayollar</a> •
@@ -72,11 +73,44 @@ _Görseller uygulamanın terminal arayüzünden örnek verilerle üretildi. Büy
 | **Sadece Yeni** | — | ✓ |
 | **Sadece Geçmiş** | ✓ | — |
 
-- **Aktarım yöntemi** — Uygun videolar Telegram içinde kopyalanır. Akış gerektiğinde servis videoyu geçici dosya oluşturmadan 512 KiB parçalarla RAM üzerinden aktarır. En fazla dört indirme ve dört yükleme görevi paralel çalışır.
+- **Aktarım yöntemi** — Uygun videolar Telegram içinde kopyalanır. Akış gerektiğinde geçici dosya oluşturmadan 512 KiB parçalarla RAM üzerinden aktarılır: geçmiş taramasında 4×4 paralel boru hattı, canlı dinleme ve telafi aktarımlarında ise `FloodWait` riskini düşürmek için **tek akışlı (1×1 sıralı)** aktarım kullanılır.
+- **Tek sıralı çoklu kanal aktarımı** — Aynı anda birden fazla kaynak kanaldan video gelse bile aktarımlar eşzamanlı değil, tek global kilit üzerinden sırayla yapılır; canlı videolarda her aktarım arasında 8–12 sn sakin bekleme uygulanır.
+- **Çevrimdışı telafi (Catch-Up)** — `Geçmiş + Yeni` ve `Sadece Yeni` worker’larda hem oluştururken hem aktifken açılıp kapatılabilir. Worker duraklatıldığında veya sunucu kapalıyken gelen yeni videolar açılışta otomatik tespit edilir, yönetim botuyla kaç video bulunduğu bildirilir ve tek akışla sırayla aktarılır.
 - **Açıklama ve spoiler** — Her worker için açıklamayı korumayı ve spoiler bulanıklığını kaldırmayı ayrı ayrı seçebilirsiniz.
 - **Geçmiş taraması** — SQLite, her worker için tarama konumunu ve kopyalanan mesaj kimliklerini saklar. Yeniden başlatınca tarama kayıtlı konumdan sürer.
-- **Canlı takip** — Aktarım sırasında tablo iki saniyede bir yenilenir. Hatalar, hız sınırı ve geçmiş taramasının tamamlanması için bot bildirimi alabilirsiniz.
+- **Canlı takip** — Aktarım sırasında tablo iki saniyede bir yenilenir; sırada bekleyen videolar (`⏳ Sırada bekliyor`) anlık görünür. Hatalar, hız sınırı, telafi ve geçmiş taramasının tamamlanması için bot bildirimi alabilirsiniz.
 - **Boşta çalışma** — Worker’lar mesaj kuyruğunda bekler. Bot boşta tek istekte 50 saniyeye kadar bekler ve komut geldiğinde yanıtı hemen alabilir. Aktarımlar durduktan 15 saniye sonra servis kullanılmayan belleği serbest bırakmayı dener.
+
+---
+
+## FloodWait Koruması ve Önlemler
+
+Telegram API hız sınırına (`FloodWaitError`) takılmamak için servis hem yerleşik koruma katmanları içerir hem de sunucu/hesap tarafında bazı pratik kurallara uyulması önerilir.
+
+### Dahili (Otomatik) Korumalar
+
+- **Canlıda tek akışlı (1×1) aktarım** — Canlı dinlenen kanallarda ve çevrimdışı telafi aktarımlarında paralel indirme/yükleme görevleri kapalıdır. Bir 512 KiB parça indirilir, aynı parça yüklenir ve sonraki parçaya geçmeden **0.2 sn** beklenir; kapak görüntüsü (thumbnail) de sırayla yüklenir.
+- **Kanallar arası global sıralama** — Aynı anda 2 veya daha fazla kaynak kanaldan video gelse bile aynı anda yalnızca **1 video** aktarılır. Diğer videolar sırayla (`⏳ Sırada bekliyor`) bekler ve hiçbir kanal diğerini kilitlemez.
+- **Videolar arası rastgele bekleme (jitter)** — Arka arkaya gelen canlı videolarda her aktarım arasında rastgele **8–12 sn** beklenir. Tekil bir video geldiğinde öncesinde yakın zamanlı aktarım yoksa beklemeden başlar.
+- **Otomatik FloodWait bekleme ve ek soğuma** — Telegram hız sınırı dönerse servis gerekli süreyi (600 sn’ye kadar) otomatik bekler, kaldığı parçadan devam eder ve o aktarımın ardından tüm worker’lar için ek **15 sn** soğuma süresi uygular.
+
+Süreleri kendi kullanımınıza göre `docker-compose.yml` içindeki `environment` bölümünden özelleştirebilirsiniz:
+
+| Ortam Değişkeni | Varsayılan | Açıklama |
+| --- | :---: | --- |
+| `TGWORKER_LIVE_DELAY_MIN` | `8.0` | Canlı videolar arası en az bekleme süresi (saniye) |
+| `TGWORKER_LIVE_DELAY_MAX` | `12.0` | Canlı videolar arası en fazla bekleme süresi (saniye) |
+| `TGWORKER_LIVE_CHUNK_DELAY` | `0.2` | Canlı tek akışta 512 KiB parçalar arası bekleme (saniye) |
+| `TGWORKER_HISTORY_DELAY` | `1.5` | Geçmiş arşiv taramasında videolar arası bekleme (saniye) |
+| `TGWORKER_FLOOD_COOLDOWN` | `15.0` | `FloodWait` uyarısından sonra tüm worker’lara eklenen soğuma (saniye) |
+
+### Hesap ve Sunucu (AWS / VPS) İçin Önerilen Önlemler
+
+- **Aynı hesapla paralel başka araç çalıştırmayın** — `FloodWait` limiti telefon numarası/hesap bazlıdır; aynı oturumla eşzamanlı başka bot, script veya toplu indirme aracı çalıştırmak ortak kotayı hızla tüketir.
+- **Hesap yaşı ve Telegram Premium** — Yeni açılmış Telegram hesapları hız sınırına çok daha çabuk takılır; eski ve düzenli kullanılan hesaplar ile **Telegram Premium** hesapların indirme/yükleme limitleri belirgin şekilde daha rahattır.
+- **Bulut (AWS EC2 / VPS) IP’lerinde sakin aralıklar kullanın** — Veri merkezi IP aralıklarında sabit ve hızlı seri gönderimler daha kolay limite takılır. Yoğun kanallarda `TGWORKER_LIVE_DELAY_MIN` / `MAX` değerlerini 12–20 sn bandına çıkarmak faydalıdır.
+- **Geçmiş arşiv taraması ile canlı takibi aynı anda yormayın** — Büyük bir kanalın geçmiş taraması (4×4 hızlı mod) sürerken aynı hesapta çok sayıda yoğun canlı kanal açmak genel kotayı zorlayabilir; önce büyük arşiv taramasını bitirip ardından canlı kanalları yoğunlaştırmak daha güvenlidir.
+- **Çok sayıda video birikmişse acele etmeyin** — Çevrimdışı telafi açıldığında biriken videolar otomatik olarak tek akışla ve sakin aralıklarla aktarılır; süreci hızlandırmak için aynı kaynak kanala ikinci bir worker eklemeyin.
 
 ---
 
@@ -131,7 +165,7 @@ chmod +x startcli.sh
 | **7** | Türkçe ve İngilizce arasında geçiş yap |
 | **0** | Servisi çalışır bırakarak çık |
 
-**Worker ekranında** • **r** yenile • **p** duraklat veya devam et • **a** ad değiştir • **l** logları aç • **Enter** ana menüye dön
+**Worker ekranında** • **r** yenile • **p** duraklat veya devam et • **t** çevrimdışı telafiyi aç/kapat • **a** ad değiştir • **l** logları aç • **Enter** ana menüye dön
 
 ## Yönetim Botu
 
@@ -194,6 +228,14 @@ Hesabı sıfırlamadan önce doğru proje dizininde olduğunuzu kontrol edin. `d
 ## Sürüm Geçmişi
 
 <details open>
+<summary><strong>Güncel</strong> — FloodWait korumalı canlı aktarım ve çevrimdışı telafi</summary>
+
+- Canlı dinlenen kanallarda tek akışlı (1×1 sıralı) aktarım, 8–12 sn rastgele bekleme aralığı ve tüm kaynak kanallar arası tek global sıralama kilidi.
+- `Geçmiş + Yeni` ve `Sadece Yeni` worker’lar için açılıp kapatılabilen **Çevrimdışı Telafi (Catch-Up)** sistemi ve sunucu açılışında kaçırılan video sayısı için yönetim botu bildirimi.
+- Yeni worker eklerken ve aktif worker’larda CLI (`t`) ve Telegram botu (`🔄 Telafi Aç/Kapat`) üzerinden anlık telafi kontrolü ve 11 otomatik test.
+</details>
+
+<details>
 <summary><strong>v0.5</strong> — Boşta kaynak kullanımı ve Docker</summary>
 
 - Kaynağa göre mesaj yönlendirme ve aktarım sonrası bellek temizliği.

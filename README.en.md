@@ -3,7 +3,7 @@
 ![Telegram Worker](https://img.shields.io/badge/TELEGRAM_WORKER-229ED9?style=for-the-badge&logo=telegram&logoColor=white)
 ![Platform](https://img.shields.io/badge/Linux-Docker_Compose-0078D7?style=for-the-badge&logo=docker&logoColor=white)
 ![License](https://img.shields.io/badge/LICENSE-GPLv3-2EA043?style=for-the-badge&logo=github&logoColor=white)
-![Tests](https://img.shields.io/badge/TESTS-7_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
+![Tests](https://img.shields.io/badge/TESTS-11_PASSED-0EA5E9?style=for-the-badge&logo=python&logoColor=white)
 ![Python](https://img.shields.io/badge/PYTHON-3.12-F97316?style=for-the-badge&logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/VERSION-v0.5-F97316?style=for-the-badge&logo=rocket&logoColor=white)
 
@@ -11,6 +11,7 @@
 
 <p>
   <a href="#features">Features</a> •
+  <a href="#floodwait-protection--best-practices">FloodWait Protection</a> •
   <a href="#ui-gallery">UI Gallery</a> •
   <a href="#installation">Installation</a> •
   <a href="#shortcuts">Shortcuts</a> •
@@ -72,11 +73,44 @@ _These previews use the actual terminal interface with sample data. Click an ima
 | **Live only** | — | ✓ |
 | **History only** | ✓ | — |
 
-- **Transfer method** — Eligible videos are copied within Telegram. When streaming is necessary, the service moves 512 KiB chunks through memory with up to four download and four upload tasks. It creates no temporary video files.
+- **Transfer method** — Eligible videos are copied within Telegram. When streaming is necessary, the service moves 512 KiB chunks through RAM with zero temporary video files: 4×4 pipelined streaming for history archives, and **single-stream (1×1 sequential)** streaming for live and catch-up transfers to minimize `FloodWait` risk.
+- **Global sequential multi-channel queue** — Even if multiple source channels post videos at the same time, transfers run strictly one at a time via a single global lock, with an unhurried 8–12s jittered cooldown between consecutive live videos.
+- **Offline catch-up** — Configurable on both new and active `History + Live` / `Live only` workers. When a worker resumes or the server restarts, videos posted while offline are automatically detected, reported with their count via the management bot, and transferred sequentially in single-stream mode.
 - **Captions and spoilers** — Choose whether to keep captions and remove spoiler blur for each worker.
 - **History scans** — SQLite stores the scan position and copied message IDs per worker. A scan resumes from its saved position after a restart.
-- **Live monitoring** — The table refreshes every two seconds during transfers. The bot can notify you about errors, rate limits and completed history scans.
+- **Live monitoring** — The table refreshes every two seconds during transfers and displays queued counts (`⏳ Queued`). The bot notifies you about errors, rate limits, offline catch-up counts, and completed scans.
 - **Idle operation** — Workers wait on message queues. A bot request can remain open for up to 50 seconds and return as soon as a command arrives. After 15 quiet seconds following transfers, the service tries to release unused memory.
+
+---
+
+## FloodWait Protection & Best Practices
+
+To minimize Telegram API rate limits (`FloodWaitError`), the daemon combines built-in pacing protections with practical operational guidelines.
+
+### Built-in Protections
+
+- **Single-stream (1×1) live transfers** — Parallel download/upload chunk workers are disabled for live-monitored channels and offline catch-up. Each 512 KiB chunk is downloaded and uploaded strictly one at a time with a **0.2s** gentle pause between parts; thumbnails are uploaded sequentially too.
+- **Global serialization across channels** — Only **1 video** transfers across the entire daemon at any instant, even when two or more source channels receive videos simultaneously. Waiting workers appear as `⏳ Queued` and take turns fairly.
+- **Jittered inter-video pacing** — Consecutive live videos wait a randomized **8–12s** cooldown between transfers. Isolated single videos start immediately when no recent transfer occurred.
+- **Automatic FloodWait backoff & cooldown** — If Telegram returns `FloodWaitError`, the relay sleeps up to 600s, resumes from the exact part where it paused, and adds an extra **15s** cooldown across all workers after the transfer finishes.
+
+You can tune all pacing values via `environment` in `docker-compose.yml`:
+
+| Environment Variable | Default | Description |
+| --- | :---: | --- |
+| `TGWORKER_LIVE_DELAY_MIN` | `8.0` | Minimum delay between consecutive live videos (seconds) |
+| `TGWORKER_LIVE_DELAY_MAX` | `12.0` | Maximum delay between consecutive live videos (seconds) |
+| `TGWORKER_LIVE_CHUNK_DELAY` | `0.2` | Delay between 512 KiB parts in single-stream live mode (seconds) |
+| `TGWORKER_HISTORY_DELAY` | `1.5` | Delay between videos during history archive scans (seconds) |
+| `TGWORKER_FLOOD_COOLDOWN` | `15.0` | Extra global cooldown applied after a `FloodWait` warning (seconds) |
+
+### Account & Server (AWS / VPS) Recommendations
+
+- **Avoid running other tools on the same account** — Rate limits apply per Telegram account; running another script, userbot, or bulk downloader on the same phone number drains the shared quota.
+- **Account age & Telegram Premium** — Newly created accounts hit `FloodWait` much faster. Aged accounts and **Telegram Premium** accounts have significantly higher upload/download and messaging limits.
+- **Use relaxed pacing on cloud IPs (AWS EC2 / VPS)** — Fixed-interval bursts from datacenter IP blocks trigger rate limits more readily. For high-volume channels, raising `TGWORKER_LIVE_DELAY_MIN` / `MAX` to 12–20s adds extra headroom.
+- **Avoid mixing heavy history archives with busy live bursts** — History mode uses faster 4×4 pipelined streaming; finishing large one-time archives before stacking many high-volume live channels keeps account quota healthy.
+- **Do not duplicate workers to speed up catch-up** — Offline catch-up intentionally drains missed videos calmly one by one; adding duplicate workers on the same source only increases API pressure.
 
 ---
 
@@ -131,7 +165,7 @@ Select **[1] Add new worker**. Search for the source by name, then choose a dest
 | **7** | Switch between Turkish and English |
 | **0** | Exit and leave the service running |
 
-**Worker screen** • **r** refresh • **p** pause or resume • **a** rename • **l** view logs • **Enter** return to menu
+**Worker screen** • **r** refresh • **p** pause or resume • **c** toggle offline catch-up • **a** rename • **l** view logs • **Enter** return to menu
 
 ## Management Bot
 
@@ -194,6 +228,14 @@ Use **[2] → p** to pause. Deleting a worker also removes its copied message re
 ## Changelog
 
 <details open>
+<summary><strong>Latest</strong> — FloodWait-safe live transfers and offline catch-up</summary>
+
+- Single-stream (1×1 sequential) live transfers, 8–12s jittered inter-video pacing, and a single global lock serializing simultaneous source channels.
+- Configurable **Offline Catch-Up** for `History + Live` and `Live only` workers with proactive management bot notifications reporting missed video counts on startup/resume.
+- Toggle catch-up on new and active workers from CLI (`c`) and Telegram bot (`🔄 Enable/Disable Catch-Up`), plus 11 automated tests.
+</details>
+
+<details>
 <summary><strong>v0.5</strong> — Idle resource usage and Docker</summary>
 
 - Route messages by source and release unused memory after transfers.

@@ -52,6 +52,7 @@ class StateStore:
                 mode TEXT NOT NULL DEFAULT 'both',
                 keep_caption INTEGER NOT NULL DEFAULT 1,
                 strip_spoiler INTEGER NOT NULL DEFAULT 0,
+                catchup_missed INTEGER NOT NULL DEFAULT 0,
                 enabled INTEGER NOT NULL DEFAULT 1,
                 last_msg_id INTEGER NOT NULL DEFAULT 0,
                 history_done INTEGER NOT NULL DEFAULT 0,
@@ -82,6 +83,19 @@ class StateStore:
         cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(workers)").fetchall()}
         if "strip_spoiler" not in cols:
             self._conn.execute("ALTER TABLE workers ADD COLUMN strip_spoiler INTEGER NOT NULL DEFAULT 0")
+        if "catchup_missed" not in cols:
+            self._conn.execute("ALTER TABLE workers ADD COLUMN catchup_missed INTEGER NOT NULL DEFAULT 0")
+            # Backfill checkpoint from already-copied messages for existing workers so enabling catch-up stays safe.
+            self._conn.execute(
+                """
+                UPDATE workers
+                SET last_msg_id = COALESCE(
+                    (SELECT MAX(msg_id) FROM copied_messages WHERE copied_messages.worker_id = workers.id),
+                    0
+                )
+                WHERE last_msg_id = 0
+                """
+            )
         self._conn.commit()
 
     def close(self) -> None:
@@ -182,16 +196,18 @@ class StateStore:
         mode: str = "both",
         keep_caption: bool = True,
         strip_spoiler: bool = False,
+        catchup_missed: bool = True,
     ) -> dict[str, Any]:
         mode = mode if mode in ("both", "live", "history") else "both"
         history_done = 1 if mode == "live" else 0
+        effective_catchup = 1 if (catchup_missed and mode in ("both", "live")) else 0
         cur = self._conn.execute(
             """
             INSERT INTO workers (
                 name, source_id, source_title, source_username, source_protected,
                 target_id, target_title, target_username, mode, keep_caption,
-                strip_spoiler, enabled, last_msg_id, history_done, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
+                strip_spoiler, catchup_missed, enabled, last_msg_id, history_done, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)
             """,
             (
                 name.strip() or f"{source_title} → {target_title}",
@@ -205,6 +221,7 @@ class StateStore:
                 mode,
                 1 if keep_caption else 0,
                 1 if strip_spoiler else 0,
+                effective_catchup,
                 history_done,
                 utc_now(),
             ),
@@ -215,6 +232,14 @@ class StateStore:
     def set_worker_enabled(self, worker_id: int, enabled: bool) -> dict[str, Any] | None:
         self._conn.execute(
             "UPDATE workers SET enabled = ? WHERE id = ?",
+            (1 if enabled else 0, worker_id),
+        )
+        self._conn.commit()
+        return self.get_worker(worker_id)
+
+    def set_worker_catchup(self, worker_id: int, enabled: bool) -> dict[str, Any] | None:
+        self._conn.execute(
+            "UPDATE workers SET catchup_missed = ? WHERE id = ?",
             (1 if enabled else 0, worker_id),
         )
         self._conn.commit()

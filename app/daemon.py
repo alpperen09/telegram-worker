@@ -7,7 +7,9 @@ import gc
 import html
 import logging
 import os
+import random
 import signal
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -34,6 +36,24 @@ logging.basicConfig(
 log = logging.getLogger("tgworker.daemon")
 
 
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Gentle anti-FloodWait pacing for live-monitored channels (overridable via env vars).
+LIVE_DELAY_MIN_SEC = _env_float("TGWORKER_LIVE_DELAY_MIN", 8.0, minimum=0.0)
+LIVE_DELAY_MAX_SEC = max(LIVE_DELAY_MIN_SEC, _env_float("TGWORKER_LIVE_DELAY_MAX", 12.0, minimum=0.0))
+LIVE_CHUNK_DELAY_SEC = _env_float("TGWORKER_LIVE_CHUNK_DELAY", 0.2, minimum=0.0)
+HISTORY_DELAY_SEC = _env_float("TGWORKER_HISTORY_DELAY", 1.5, minimum=0.0)
+FLOOD_EXTRA_COOLDOWN_SEC = _env_float("TGWORKER_FLOOD_COOLDOWN", 15.0, minimum=0.0)
+
+
 def _release_unused_memory() -> None:
     # Telegram messages can form cycles. Return free heap pages to Linux after a burst.
     gc.collect()
@@ -54,11 +74,13 @@ class WorkerRuntime:
     current_file: str = ""
     done_bytes: int = 0
     total_bytes: int = 0
+    catchup_remaining: int = 0
     live_queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     task: asyncio.Task | None = None
 
     def to_status(self) -> dict[str, Any]:
         pct = int(self.done_bytes * 100 / self.total_bytes) if self.total_bytes > 0 else 0
+        queued = self.live_queue.qsize() + self.catchup_remaining + (1 if self.phase == "queued" else 0)
         return {
             "running": self.task is not None and not self.task.done(),
             "phase": self.phase,
@@ -66,6 +88,7 @@ class WorkerRuntime:
             "done_bytes": self.done_bytes,
             "total_bytes": self.total_bytes,
             "progress_pct": min(100, pct),
+            "queued_count": queued,
         }
 
 
@@ -85,7 +108,10 @@ class WorkerDaemon:
         self._runtimes: dict[int, WorkerRuntime] = {}
         self._listeners: dict[int, dict[int, WorkerRuntime]] = {}
         self._cleanup_timer: asyncio.TimerHandle | None = None
-        self._relay_sem = asyncio.Semaphore(2)
+        # Strict global serialization: only one transfer runs at a time across all source channels.
+        self._relay_lock = asyncio.Lock()
+        self._last_relay_end: float = 0.0
+        self._flood_cooldown_until: float = 0.0
         self._setup_lock = asyncio.Lock()
         self._bot_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -104,7 +130,7 @@ class WorkerDaemon:
 
     def _cleanup_if_idle(self) -> None:
         self._cleanup_timer = None
-        if not any(rt.phase in ("copying", "history") for rt in self._runtimes.values()):
+        if not any(rt.phase in ("copying", "queued", "catchup", "history") for rt in self._runtimes.values()):
             _release_unused_memory()
 
     def _log(self, level: str, message: str, worker_id: int | None = None) -> None:
@@ -226,8 +252,7 @@ class WorkerDaemon:
             self._handler_attached = True
         acc = self._account_info() or {}
         self._log("INFO", self._t("log_session_opened", name=acc.get("name", ""), username=acc.get("username", "-")))
-        await self._sync_workers()
-        self._schedule_cleanup()
+        # Start the management bot BEFORE launching workers so startup catch-up notifications are delivered.
         await self._start_bot_if_configured()
         if notify_startup and self.bot and self.bot.running:
             workers = self.store.list_workers()
@@ -235,6 +260,8 @@ class WorkerDaemon:
             self._notify_async(
                 self._t("notif_daemon_started", name=_esc(acc.get("name", "")), active=active, total=len(workers))
             )
+        await self._sync_workers()
+        self._schedule_cleanup()
 
     async def _on_new_message(self, event: events.NewMessage.Event) -> None:
         listeners = self._listeners.get(event.chat_id)
@@ -286,6 +313,55 @@ class WorkerDaemon:
         for wid in list(self._runtimes.keys()):
             await self._stop_worker(wid)
 
+    async def _get_latest_channel_msg_id(self, src_entity: Any) -> int:
+        if not self.client:
+            return 0
+        try:
+            async for msg in self.client.iter_messages(src_entity, limit=1):
+                return int(msg.id)
+        except Exception:
+            pass
+        return 0
+
+    async def _seed_worker_checkpoint(self, worker_id: int, source_id: int) -> int:
+        if not self.authorized or not self.client:
+            return 0
+        try:
+            src_entity = await self.client.get_input_entity(int(source_id))
+        except Exception:
+            try:
+                async for _ in self.client.iter_dialogs(limit=300):
+                    pass
+                src_entity = await self.client.get_input_entity(int(source_id))
+            except Exception:
+                return 0
+        latest_id = await self._get_latest_channel_msg_id(src_entity)
+        if latest_id > 0:
+            self.store.update_checkpoint(worker_id, latest_id)
+        return latest_id
+
+    async def _wait_relay_cooldown(self, *, is_history: bool) -> None:
+        """Space consecutive transfers calmly across all channels to prevent FloodWait."""
+        now = time.monotonic()
+        flood_rem = self._flood_cooldown_until - now
+        if flood_rem > 0:
+            await asyncio.sleep(flood_rem)
+            now = time.monotonic()
+
+        if self._last_relay_end <= 0.0:
+            return
+
+        if is_history:
+            target_gap = HISTORY_DELAY_SEC
+        elif LIVE_DELAY_MAX_SEC > LIVE_DELAY_MIN_SEC:
+            target_gap = random.uniform(LIVE_DELAY_MIN_SEC, LIVE_DELAY_MAX_SEC)
+        else:
+            target_gap = LIVE_DELAY_MIN_SEC
+
+        remaining = target_gap - (now - self._last_relay_end)
+        if remaining > 0:
+            await asyncio.sleep(remaining)
+
     async def _run_worker(self, worker_id: int, rt: WorkerRuntime) -> None:
         assert self.client is not None
         worker = self.store.get_worker(worker_id)
@@ -321,88 +397,119 @@ class WorkerDaemon:
                 )
                 return
 
-        async def process_video(msg: Any, *, is_history: bool) -> None:
+        async def process_video(msg: Any, *, is_history: bool) -> str:
             current = self.store.get_worker(worker_id)
             if not current or not current["enabled"]:
-                return
+                return "skipped"
             if self.store.is_copied(worker_id, int(msg.id)):
-                if is_history:
-                    self.store.update_checkpoint(worker_id, int(msg.id))
-                return
+                self.store.update_checkpoint(worker_id, int(msg.id))
+                return "skipped"
 
             fname = video_filename(msg)
             total = int(getattr(getattr(msg, "document", None), "size", 0) or 0)
+            rt.phase = "queued"
+            rt.current_file = fname
+            rt.done_bytes = 0
+            rt.total_bytes = total
 
-            async with self._relay_sem:
-                rt.phase = "copying"
-                rt.current_file = fname
-                rt.done_bytes = 0
-                rt.total_bytes = total
+            try:
+                async with self._relay_lock:
+                    current = self.store.get_worker(worker_id)
+                    if not current or not current["enabled"]:
+                        return "skipped"
+                    if self.store.is_copied(worker_id, int(msg.id)):
+                        self.store.update_checkpoint(worker_id, int(msg.id))
+                        return "skipped"
 
-                def on_progress(done: int, size: int) -> None:
-                    rt.done_bytes = done
-                    rt.total_bytes = size
+                    await self._wait_relay_cooldown(is_history=is_history)
 
-                def on_log(text: str) -> None:
-                    self._log("WARN", text, worker_id)
-                    if "FloodWait" in text:
-                        self._notify_async(
-                            self._t("notif_flood_wait", wid=worker_id, name=_esc(current["name"]), text=_esc(text)),
-                            throttle_key=f"flood:{worker_id}",
-                            throttle_sec=90.0,
-                        )
+                    current = self.store.get_worker(worker_id)
+                    if not current or not current["enabled"]:
+                        return "skipped"
 
-                try:
-                    stats = await relay_video_zero_disk(
-                        self.client,
-                        msg,
-                        src_entity,
-                        dst_entity,
-                        source_protected=bool(current["source_protected"]),
-                        keep_caption=bool(current["keep_caption"]),
-                        strip_spoiler=bool(current.get("strip_spoiler", 0)),
-                        progress_cb=on_progress,
-                        log_cb=on_log,
-                        lang=self.lang,
-                    )
-                    self.store.mark_copied(worker_id, int(msg.id), update_checkpoint=is_history)
-                    if stats.method == "forwarded":
-                        self._log("INFO", self._t("log_forwarded", msg_id=msg.id, fname=fname, sec=stats.elapsed_sec), worker_id)
-                    else:
-                        mb = stats.total_bytes / (1024 * 1024)
-                        self._log(
-                            "INFO",
-                            self._t("log_streamed", msg_id=msg.id, fname=fname, mb=mb, sec=stats.elapsed_sec, speed=stats.speed_mbps),
-                            worker_id,
-                        )
-                    await asyncio.sleep(1.5)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    self.store.record_failure(worker_id, str(exc))
-                    self._log("ERROR", self._t("log_transfer_failed", msg_id=msg.id, fname=fname, exc=exc), worker_id)
-                    self._notify_async(
-                        self._t(
-                            "notif_transfer_err",
-                            wid=worker_id,
-                            name=_esc(current["name"]),
-                            msg_id=msg.id,
-                            fname=_esc(fname),
-                            exc=_esc(exc),
-                        ),
-                        throttle_key=f"err:{worker_id}",
-                        throttle_sec=30.0,
-                    )
-                    await asyncio.sleep(3.0)
-                finally:
-                    rt.current_file = ""
+                    rt.phase = "copying"
+                    rt.current_file = fname
                     rt.done_bytes = 0
-                    rt.total_bytes = 0
-                    self._schedule_cleanup()
+                    rt.total_bytes = total
+                    had_flood = False
+
+                    def on_progress(done: int, size: int) -> None:
+                        rt.done_bytes = done
+                        rt.total_bytes = size
+
+                    def on_log(text: str) -> None:
+                        nonlocal had_flood
+                        self._log("WARN", text, worker_id)
+                        if "FloodWait" in text:
+                            had_flood = True
+                            self._notify_async(
+                                self._t("notif_flood_wait", wid=worker_id, name=_esc(current["name"]), text=_esc(text)),
+                                throttle_key=f"flood:{worker_id}",
+                                throttle_sec=90.0,
+                            )
+
+                    try:
+                        stats = await relay_video_zero_disk(
+                            self.client,
+                            msg,
+                            src_entity,
+                            dst_entity,
+                            source_protected=bool(current["source_protected"]),
+                            keep_caption=bool(current["keep_caption"]),
+                            strip_spoiler=bool(current.get("strip_spoiler", 0)),
+                            sequential=not is_history,
+                            chunk_delay_sec=0.0 if is_history else LIVE_CHUNK_DELAY_SEC,
+                            progress_cb=on_progress,
+                            log_cb=on_log,
+                            lang=self.lang,
+                        )
+                        self.store.mark_copied(worker_id, int(msg.id), update_checkpoint=True)
+                        if stats.method == "forwarded":
+                            self._log("INFO", self._t("log_forwarded", msg_id=msg.id, fname=fname, sec=stats.elapsed_sec), worker_id)
+                        else:
+                            mb = stats.total_bytes / (1024 * 1024)
+                            log_key = "log_streamed_seq" if stats.sequential else "log_streamed"
+                            self._log(
+                                "INFO",
+                                self._t(log_key, msg_id=msg.id, fname=fname, mb=mb, sec=stats.elapsed_sec, speed=stats.speed_mbps),
+                                worker_id,
+                            )
+                        return "copied"
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.store.record_failure(worker_id, str(exc))
+                        self._log("ERROR", self._t("log_transfer_failed", msg_id=msg.id, fname=fname, exc=exc), worker_id)
+                        self._notify_async(
+                            self._t(
+                                "notif_transfer_err",
+                                wid=worker_id,
+                                name=_esc(current["name"]),
+                                msg_id=msg.id,
+                                fname=_esc(fname),
+                                exc=_esc(exc),
+                            ),
+                            throttle_key=f"err:{worker_id}",
+                            throttle_sec=30.0,
+                        )
+                        self._flood_cooldown_until = max(self._flood_cooldown_until, time.monotonic() + 3.0)
+                        return "failed"
+                    finally:
+                        now = time.monotonic()
+                        self._last_relay_end = now
+                        if had_flood:
+                            self._flood_cooldown_until = max(self._flood_cooldown_until, now + FLOOD_EXTRA_COOLDOWN_SEC)
+            finally:
+                rt.current_file = ""
+                rt.done_bytes = 0
+                rt.total_bytes = 0
+                self._schedule_cleanup()
 
         try:
             worker = self.store.get_worker(worker_id)
+            ran_history = False
             if worker and worker["mode"] in ("history", "both") and not worker["history_done"]:
+                ran_history = True
                 rt.phase = "history"
                 min_id = int(worker["last_msg_id"])
                 self._log("INFO", self._t("log_scanning_history", min_id=min_id), worker_id)
@@ -417,6 +524,9 @@ class WorkerDaemon:
                     await process_video(msg, is_history=True)
                     rt.phase = "history"
                 self.store.mark_history_done(worker_id)
+                latest_id = await self._get_latest_channel_msg_id(src_entity)
+                if latest_id > 0:
+                    self.store.update_checkpoint(worker_id, latest_id)
                 self._schedule_cleanup()
                 updated = self.store.get_worker(worker_id) or worker
                 self._log("INFO", self._t("log_history_done"), worker_id)
@@ -435,6 +545,82 @@ class WorkerDaemon:
             if not worker or worker["mode"] == "history":
                 rt.phase = "completed"
                 return
+
+            # Offline catch-up scan for live-listening workers ("live" or post-history "both").
+            if not ran_history:
+                min_id = int(worker["last_msg_id"])
+                if worker.get("catchup_missed") and min_id > 0:
+                    rt.phase = "catchup"
+                    missed: list[Any] = []
+                    async for msg in self.client.iter_messages(
+                        src_entity,
+                        filter=InputMessagesFilterVideo,
+                        reverse=True,
+                        min_id=min_id,
+                    ):
+                        if not is_video_message(msg):
+                            continue
+                        if self.store.is_copied(worker_id, int(msg.id)):
+                            self.store.update_checkpoint(worker_id, int(msg.id))
+                            continue
+                        missed.append(msg)
+
+                    if missed:
+                        total_missed = len(missed)
+                        self._log("INFO", self._t("log_catchup_found", count=total_missed), worker_id)
+                        self._notify_async(
+                            self._t(
+                                "notif_catchup_found",
+                                wid=worker_id,
+                                name=_esc(worker["name"]),
+                                count=total_missed,
+                            )
+                        )
+                        copied_ok = 0
+                        failed_ok = 0
+                        try:
+                            for idx, msg in enumerate(missed):
+                                rt.catchup_remaining = total_missed - idx - 1
+                                outcome = await process_video(msg, is_history=False)
+                                if outcome == "copied":
+                                    copied_ok += 1
+                                elif outcome == "failed":
+                                    failed_ok += 1
+                                rt.phase = "catchup"
+                        finally:
+                            rt.catchup_remaining = 0
+
+                        latest_worker = self.store.get_worker(worker_id) or worker
+                        self._log(
+                            "INFO",
+                            self._t("log_catchup_done", copied=copied_ok, total=total_missed, failed=failed_ok),
+                            worker_id,
+                        )
+                        self._notify_async(
+                            self._t(
+                                "notif_catchup_done",
+                                wid=worker_id,
+                                name=_esc(latest_worker["name"]),
+                                copied=copied_ok,
+                                total=total_missed,
+                                failed=failed_ok,
+                            )
+                        )
+                        if failed_ok == 0:
+                            latest_id = await self._get_latest_channel_msg_id(src_entity)
+                            if latest_id > 0:
+                                self.store.update_checkpoint(worker_id, latest_id)
+                        self._schedule_cleanup()
+                    else:
+                        latest_id = await self._get_latest_channel_msg_id(src_entity)
+                        if latest_id > 0:
+                            self.store.update_checkpoint(worker_id, latest_id)
+                else:
+                    # First start for a new live worker (min_id == 0) or catch-up disabled:
+                    # anchor checkpoint to the current channel head so future catch-up starts cleanly from now.
+                    latest_id = await self._get_latest_channel_msg_id(src_entity)
+                    if latest_id > 0:
+                        self.store.update_checkpoint(worker_id, latest_id)
 
             rt.phase = "live"
             self._log("INFO", self._t("log_live_listening"), worker_id)
@@ -468,6 +654,7 @@ class WorkerDaemon:
             for wid, rt in self._runtimes.items()
             if rt.phase == "copying"
         ]
+        queued_count = sum(rt.to_status()["queued_count"] for rt in self._runtimes.values())
         return {
             "lang": self.lang,
             "configured": creds is not None,
@@ -479,6 +666,7 @@ class WorkerDaemon:
             "worker_count": len(workers),
             "enabled_count": sum(1 for w in workers if w["enabled"]),
             "active_transfers": active_transfers,
+            "queued_count": queued_count,
         }
 
     def build_workers_payload(self) -> list[dict[str, Any]]:
@@ -493,6 +681,7 @@ class WorkerDaemon:
                 "done_bytes": 0,
                 "total_bytes": 0,
                 "progress_pct": 0,
+                "queued_count": 0,
             }
             enriched.append({**w, "runtime": status})
         return enriched
@@ -575,6 +764,7 @@ class WorkerDaemon:
         mode: str = "both",
         keep_caption: bool = True,
         strip_spoiler: bool = False,
+        catchup_missed: bool = True,
     ) -> dict[str, Any]:
         worker = self.store.create_worker(
             name=name,
@@ -588,9 +778,30 @@ class WorkerDaemon:
             mode=mode,
             keep_caption=keep_caption,
             strip_spoiler=strip_spoiler,
+            catchup_missed=catchup_missed,
         )
         self._start_worker(worker)
         return worker
+
+    async def toggle_worker_catchup_by_id(
+        self,
+        worker_id: int,
+        enabled: bool | None = None,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        worker = self.store.get_worker(worker_id)
+        if not worker:
+            return None, self._t("err_worker_not_found")
+        if worker["mode"] not in ("live", "both"):
+            return None, self._t("err_catchup_live_only")
+        new_state = (not bool(worker.get("catchup_missed", 0))) if enabled is None else bool(enabled)
+        updated = self.store.set_worker_catchup(worker_id, new_state)
+        if new_state and updated and updated["history_done"] and int(updated["last_msg_id"]) == 0:
+            await self._seed_worker_checkpoint(worker_id, int(updated["source_id"]))
+            updated = self.store.get_worker(worker_id)
+        if updated:
+            log_key = "log_catchup_enabled" if new_state else "log_catchup_disabled"
+            self._log("INFO", self._t(log_key), worker_id)
+        return updated, None
 
     async def toggle_worker_by_id(self, worker_id: int) -> dict[str, Any] | None:
         worker = self.store.get_worker(worker_id)
@@ -814,6 +1025,7 @@ class WorkerDaemon:
             mode=str(body.get("mode", "both")),
             keep_caption=bool(body.get("keep_caption", True)),
             strip_spoiler=bool(body.get("strip_spoiler", False)),
+            catchup_missed=bool(body.get("catchup_missed", True)),
         )
         return web.json_response({"ok": True, "worker": worker})
 
@@ -822,6 +1034,22 @@ class WorkerDaemon:
         updated = await self.toggle_worker_by_id(wid)
         if not updated:
             return web.json_response({"ok": False, "error": self._t("err_worker_not_found")}, status=404)
+        return web.json_response({"ok": True, "worker": updated})
+
+    async def handle_toggle_catchup(self, request: web.Request) -> web.Response:
+        wid = int(request.match_info["id"])
+        enabled: bool | None = None
+        if request.can_read_body:
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and "enabled" in body:
+                    enabled = bool(body["enabled"])
+            except Exception:
+                pass
+        updated, err = await self.toggle_worker_catchup_by_id(wid, enabled=enabled)
+        if not updated:
+            status = 404 if err == self._t("err_worker_not_found") else 400
+            return web.json_response({"ok": False, "error": err or self._t("err_worker_not_found")}, status=status)
         return web.json_response({"ok": True, "worker": updated})
 
     async def handle_rename_worker(self, request: web.Request) -> web.Response:
@@ -865,6 +1093,7 @@ class WorkerDaemon:
                 web.get("/workers", self.handle_list_workers),
                 web.post("/workers", self.handle_create_worker),
                 web.post("/workers/{id:\\d+}/toggle", self.handle_toggle_worker),
+                web.post("/workers/{id:\\d+}/catchup", self.handle_toggle_catchup),
                 web.post("/workers/{id:\\d+}/rename", self.handle_rename_worker),
                 web.delete("/workers/{id:\\d+}", self.handle_delete_worker),
                 web.get("/logs", self.handle_logs),

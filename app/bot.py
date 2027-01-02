@@ -352,6 +352,10 @@ class ManagementBot:
             wid = int(data.split(":")[1])
             await self.daemon.toggle_worker_by_id(wid)
             await self._show_worker_detail(chat_id, wid, message_id=mid)
+        elif data.startswith("wcatchup:"):
+            wid = int(data.split(":")[1])
+            await self.daemon.toggle_worker_catchup_by_id(wid)
+            await self._show_worker_detail(chat_id, wid, message_id=mid)
         elif data.startswith("wdelask:"):
             wid = int(data.split(":")[1])
             await self._confirm_delete_worker(chat_id, wid, message_id=mid)
@@ -401,6 +405,15 @@ class ManagementBot:
             await self._render_spoiler_step(chat_id, message_id=mid)
         elif data.startswith("add:sp:"):
             self._wizard["strip_spoiler"] = data.split(":")[2] == "1"
+            if self._wizard.get("mode") in ("both", "live"):
+                self._wizard["step"] = "pick_catchup"
+                await self._render_catchup_step(chat_id, message_id=mid)
+            else:
+                self._wizard["catchup_missed"] = False
+                self._wizard["step"] = "confirm"
+                await self._render_confirm_step(chat_id, message_id=mid)
+        elif data.startswith("add:cu:"):
+            self._wizard["catchup_missed"] = data.split(":")[2] == "1"
             self._wizard["step"] = "confirm"
             await self._render_confirm_step(chat_id, message_id=mid)
         elif data == "add:confirm":
@@ -501,7 +514,9 @@ class ManagementBot:
         status_dots = {
             "starting": "🟡",
             "history": "🔵",
+            "catchup": "🔄",
             "live": "🟢",
+            "queued": "⏳",
             "copying": "⬆️",
             "completed": "✅",
             "paused": "⏸️",
@@ -517,7 +532,10 @@ class ManagementBot:
             badge = self._phase(phase)
             dot = status_dots.get(phase, "⚙️")
             lock = "🔒 " if w.get("source_protected") else ""
+            queued_count = int(rt.get("queued_count", 0))
             prog = self._t("bot_worker_prog", pct=rt.get("progress_pct", 0)) if phase == "copying" else ""
+            if queued_count > 0 and phase in ("copying", "queued", "catchup"):
+                prog += self._t("bot_worker_queued", count=queued_count)
             mode_lbl = self._mode(w.get("mode", ""))
 
             default_route = f"{w['source_title']} → {w['target_title']}"
@@ -566,7 +584,15 @@ class ManagementBot:
             return
         rt = w.get("runtime") or {}
         phase = rt.get("phase", "idle")
+        queued_count = int(rt.get("queued_count", 0))
         badge = self._phase(phase)
+        if queued_count > 0 and phase in ("copying", "queued", "catchup"):
+            badge += self._t("bot_worker_queued", count=queued_count)
+        cu_val = (
+            (self._t("val_on") if w.get("catchup_missed") else self._t("val_off"))
+            if w.get("mode") in ("both", "live")
+            else self._t("val_na")
+        )
         lines = [
             self._t("bot_worker_detail_title", wid=w["id"], name=_esc(w["name"])),
             "",
@@ -575,6 +601,7 @@ class ManagementBot:
             self._t("bot_mode_label", mode=self._mode(w["mode"])),
             self._t("bot_caption_label", val=self._t("val_keeping") if w.get("keep_caption") else self._t("val_removing")),
             self._t("bot_spoiler_label", val=self._t("val_removing") if w.get("strip_spoiler") else self._t("val_keeping")),
+            self._t("bot_catchup_label", val=cu_val),
             self._t("bot_state_label", badge=badge),
             self._t("bot_stats_label", copied=w.get("copied_count", 0), failed=w.get("failed_count", 0)),
         ]
@@ -597,12 +624,19 @@ class ManagementBot:
                 {"text": toggle_label, "callback_data": f"wtoggle:{worker_id}"},
                 {"text": self._t("btn_worker_logs"), "callback_data": f"wlog:{worker_id}"},
             ],
-            [
-                {"text": self._t("btn_delete_worker"), "callback_data": f"wdelask:{worker_id}"},
-                {"text": self._t("btn_refresh"), "callback_data": f"wview:{worker_id}"},
-            ],
-            [{"text": self._t("btn_workers_list"), "callback_data": "workers"}, {"text": self._t("btn_main_menu"), "callback_data": "menu"}],
         ]
+        if w.get("mode") in ("both", "live"):
+            cu_btn = self._t("btn_catchup_off") if w.get("catchup_missed") else self._t("btn_catchup_on")
+            kb.append([{"text": cu_btn, "callback_data": f"wcatchup:{worker_id}"}])
+        kb.extend(
+            [
+                [
+                    {"text": self._t("btn_delete_worker"), "callback_data": f"wdelask:{worker_id}"},
+                    {"text": self._t("btn_refresh"), "callback_data": f"wview:{worker_id}"},
+                ],
+                [{"text": self._t("btn_workers_list"), "callback_data": "workers"}, {"text": self._t("btn_main_menu"), "callback_data": "menu"}],
+            ]
+        )
         await self._send_or_edit(chat_id, "\n".join(lines), kb, message_id=message_id)
 
     async def _confirm_delete_worker(self, chat_id: int, worker_id: int, *, message_id: int | None = None) -> None:
@@ -787,12 +821,27 @@ class ManagementBot:
         ]
         await self._send_or_edit(chat_id, text, kb, message_id=message_id)
 
+    async def _render_catchup_step(self, chat_id: int, *, message_id: int | None = None) -> None:
+        text = self._t("bot_wiz_6")
+        kb = [
+            [{"text": self._t("btn_cu_yes"), "callback_data": "add:cu:1"}],
+            [{"text": self._t("btn_cu_no"), "callback_data": "add:cu:0"}],
+            [{"text": self._t("btn_cancel_x"), "callback_data": "menu"}],
+        ]
+        await self._send_or_edit(chat_id, text, kb, message_id=message_id)
+
     async def _render_confirm_step(self, chat_id: int, *, message_id: int | None = None) -> None:
         src = self._wizard["source"]
         dst = self._wizard["target"]
         mode = self._wizard["mode"]
         keep = self._wizard["keep_caption"]
-        strip_sp = bool(self._wizard.get("strip_spoiler", True))
+        strip_sp = bool(self._wizard.get("strip_spoiler", False))
+        catchup = bool(self._wizard.get("catchup_missed", mode in ("both", "live")))
+        cu_val = (
+            (self._t("val_on") if catchup else self._t("val_off"))
+            if mode in ("both", "live")
+            else self._t("val_na")
+        )
         method = self._t("bot_method_protected") if src.get("protected") else self._t("bot_method_open")
         text = self._t(
             "bot_wiz_confirm_body",
@@ -802,6 +851,7 @@ class ManagementBot:
             mode=self._mode(mode),
             cap=self._t("val_will_keep") if keep else self._t("val_will_remove"),
             sp=self._t("val_will_remove") if strip_sp else self._t("val_will_keep"),
+            cu=cu_val,
             method=method,
         )
         kb = [
@@ -816,6 +866,7 @@ class ManagementBot:
         mode = self._wizard.get("mode", "both")
         keep = bool(self._wizard.get("keep_caption", True))
         strip_sp = bool(self._wizard.get("strip_spoiler", False))
+        catchup = bool(self._wizard.get("catchup_missed", mode in ("both", "live")))
         if not src or not dst:
             await self._show_main_menu(chat_id, message_id=message_id)
             return
@@ -831,6 +882,7 @@ class ManagementBot:
             mode=mode,
             keep_caption=keep,
             strip_spoiler=strip_sp,
+            catchup_missed=catchup,
         )
         self._wizard.clear()
         await self._send_or_edit(
