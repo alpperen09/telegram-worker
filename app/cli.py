@@ -787,7 +787,7 @@ def build_workers_table(workers: list[dict[str, Any]], lang: str) -> Table:
     table.add_column("ID", justify="right", style="bold yellow", width=4)
     table.add_column(t(lang, "col_worker"), style="bold white")
     table.add_column(t(lang, "col_route"))
-    table.add_column(t(lang, "col_mode"), width=13)
+    table.add_column(t(lang, "col_mode"), width=15)
     table.add_column(t(lang, "col_status"), width=22)
     table.add_column(t(lang, "col_copied"), justify="right", style="green", width=10)
     table.add_column(t(lang, "col_errors"), justify="right", style="red", width=6)
@@ -810,19 +810,21 @@ def build_workers_table(workers: list[dict[str, Any]], lang: str) -> Table:
 
         lock = "🔒 " if w.get("source_protected") else ""
         route = f"{lock}{w['source_title']}\n[dim]↳ {w['target_title']}[/dim]"
+        mode_lines = [mode_label(lang, w["mode"])]
+        if w.get("mode") in ("both", "live"):
+            mode_lines.append(t(lang, "tag_catchup_on" if w.get("catchup_missed") else "tag_catchup_off"))
         tags: list[str] = []
-        if w.get("mode") in ("both", "live") and w.get("catchup_missed"):
-            tags.append(t(lang, "tag_catchup"))
         if not w.get("keep_caption"):
             tags.append(t(lang, "tag_no_caption"))
         if w.get("strip_spoiler"):
             tags.append(t(lang, "tag_no_blur"))
-        tag_str = f"\n[dim]({', '.join(tags)})[/dim]" if tags else ""
+        if tags:
+            mode_lines.append(f"[dim]({', '.join(tags)})[/dim]")
         table.add_row(
             str(w["id"]),
             w["name"],
             route,
-            mode_label(lang, w["mode"]) + tag_str,
+            "\n".join(mode_lines),
             badge,
             str(w.get("copied_count", 0)),
             str(w.get("failed_count", 0)),
